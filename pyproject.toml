@@ -46,6 +46,7 @@ py-modules = [
   "thumb_cache",
   "upscale_queue",
   "video_trim",
+  "viewer_zoom",
   "write",
 ]
 

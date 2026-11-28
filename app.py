@@ -27,9 +27,11 @@ import gi  # noqa: E402
 gi.require_version("Gtk", "4.0")
 gi.require_version("Adw", "1")
 gi.require_version("Gdk", "4.0")
+gi.require_version("Gsk", "4.0")
+gi.require_version("Graphene", "1.0")
 gi.require_version("GdkPixbuf", "2.0")
 
-from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk  # noqa: E402
+from gi.repository import Adw, Gdk, GdkPixbuf, Gio, GLib, GObject, Graphene, Gsk, Gtk  # noqa: E402
 
 from filters import (  # noqa: E402
     RATING_OP_EQ,
@@ -90,6 +92,18 @@ from thumb_cache import (  # noqa: E402
     ThumbTextureCache,
     best_reuse_size,
 )
+from viewer_zoom import (  # noqa: E402
+    VIEWER_FIT_EPSILON,
+    VIEWER_ZOOM_MAX,
+    VIEWER_ZOOM_STEP,
+    clamp_pan,
+    fit_scale_for,
+    image_rect,
+    max_zoom_for,
+    scroll_zoom_factor,
+    zoom_around_point,
+    zoom_label,
+)
 from write import INBOX_SIGNAL_FILENAME  # noqa: E402
 
 # Override with EAGLE_BROWSE_APP_ID so a worktree can run beside the packaged app
@@ -99,9 +113,20 @@ THUMB_SIZE_DEFAULT = 160  # square cell edge (Eagle-style uniform tiles)
 THUMB_SIZE_MIN = 72
 THUMB_SIZE_MAX = 360
 THUMB_SIZE_STEP = 24
-VIEWER_ZOOM_STEP = 1.08  # 8% of the current on-screen size per notch
-VIEWER_ZOOM_MAX = 8.0  # cap vs native pixels
-VIEWER_ZOOM_COOLDOWN_S = 0.12
+
+
+class _ViewerPaintable(GObject.Object, Gdk.Paintable):
+    """Viewport-sized GPU paintable for still-image zoom/pan and A|B compare."""
+
+    __gtype_name__ = "EagleBrowseViewerPaintable"
+
+    def __init__(self, snapshot_cb) -> None:
+        super().__init__()
+        self._snapshot_cb = snapshot_cb
+
+    def do_snapshot(self, snapshot: Gdk.Snapshot, width: float, height: float) -> None:
+        if width > 0 and height > 0:
+            self._snapshot_cb(snapshot, float(width), float(height))
 PAGE_CHUNK = 500  # first page + each infinite-scroll increment
 BULK_EDIT_CONFIRM = 100  # confirm tag/folder writes above this many items
 SEARCH_DEBOUNCE_MS = 150
@@ -634,22 +659,24 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         self._viewer_mode: str = "image"  # "image" | "video" | "compare"
         self._viewer_fit = True  # True = contain; False = scaled
         self._viewer_scale: float | None = None  # None = fit pane; else × native
-        self._viewer_zoom_steps = 0  # 0 = fit; each notch is +1
+        self._viewer_zoom: float = 1.0  # 1.0 = fit; >1.0 = magnified
+        self._viewer_pan_x: float = 0.0  # image-center offset from viewport center (px)
+        self._viewer_pan_y: float = 0.0
+        self._viewer_pointer: tuple[float, float] | None = None
         self._viewer_pane: tuple[int, int] | None = None
         self._viewer_src_pixbuf: GdkPixbuf.Pixbuf | None = None
+        self._viewer_src_texture: Gdk.Texture | None = None
         self._compare_a_id: str | None = None
         self._compare_b_id: str | None = None
         self._compare_a_pixbuf: GdkPixbuf.Pixbuf | None = None
         self._compare_b_pixbuf: GdkPixbuf.Pixbuf | None = None
+        self._compare_a_texture: Gdk.Texture | None = None
+        self._compare_b_texture: Gdk.Texture | None = None
         self._compare_split = 0.5
         self._compare_dragging = False
         self._compare_drag_x0 = 0.0
-        self._viewer_zoom_last = 0.0
-        self._viewer_drag_h0 = 0.0
-        self._viewer_drag_v0 = 0.0
-        self._viewer_lock_center = False
-        self._viewer_center_wh: tuple[int, int] | None = None
-        self._viewer_setting_adj = False
+        self._viewer_drag_pan_x0 = 0.0
+        self._viewer_drag_pan_y0 = 0.0
         viewer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         viewer.set_hexpand(True)
         viewer.set_vexpand(True)
@@ -739,51 +766,42 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         self.viewer_body.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
         self.viewer_body.set_transition_duration(80)
 
-        self.viewer_scroll = Gtk.ScrolledWindow()
-        self.viewer_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
-        self.viewer_scroll.set_hexpand(True)
-        self.viewer_scroll.set_vexpand(True)
-        try:
-            self.viewer_scroll.set_propagate_natural_width(False)
-            self.viewer_scroll.set_propagate_natural_height(False)
-        except AttributeError:
-            pass
-        # DrawingArea reports the zoom size as its natural size, so the
-        # ScrolledWindow can pan. One source pixbuf is drawn scaled — no
-        # replace-paintable / delayed-recenter jump each notch.
-        self.viewer_picture = Gtk.DrawingArea()
+        # Viewport-sized GPU texture canvas: zoom and pan transform the drawn
+        # quad directly inside the fixed viewport — zero widget relayout or
+        # ScrolledWindow adjustment races on mouse-wheel zoom.
+        self._viewer_paintable = _ViewerPaintable(self._on_viewer_snapshot)
+        self.viewer_picture = Gtk.Picture.new_for_paintable(self._viewer_paintable)
+        self.viewer_picture.set_can_shrink(True)
+        self.viewer_picture.set_content_fit(Gtk.ContentFit.FILL)
+        self.viewer_picture.set_overflow(Gtk.Overflow.HIDDEN)
         self.viewer_picture.set_hexpand(True)
         self.viewer_picture.set_vexpand(True)
-        self.viewer_picture.set_halign(Gtk.Align.CENTER)
-        self.viewer_picture.set_valign(Gtk.Align.CENTER)
+        self.viewer_picture.set_halign(Gtk.Align.FILL)
+        self.viewer_picture.set_valign(Gtk.Align.FILL)
         self.viewer_picture.set_can_focus(True)
-        self.viewer_picture.set_draw_func(self._on_viewer_draw, None)
-        self.viewer_scroll.set_child(self.viewer_picture)
-        hadj = self.viewer_scroll.get_hadjustment()
-        vadj = self.viewer_scroll.get_vadjustment()
-        if hadj is not None:
-            hadj.connect("changed", self._on_viewer_adj_changed)
-            hadj.connect("value-changed", self._on_viewer_adj_value)
-        if vadj is not None:
-            vadj.connect("changed", self._on_viewer_adj_changed)
-            vadj.connect("value-changed", self._on_viewer_adj_value)
-        self.viewer_scroll.connect("notify::width", self._on_viewer_scroll_resized)
-        self.viewer_scroll.connect("notify::height", self._on_viewer_scroll_resized)
-        # Wheel zooms the still; capture so the ScrolledWindow does not pan instead
-        for host in (self.viewer_scroll, self.viewer_picture):
-            vz = Gtk.EventControllerScroll()
-            vz.set_flags(Gtk.EventControllerScrollFlags.VERTICAL)
-            vz.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
-            vz.connect("scroll", self._on_viewer_scroll)
-            host.add_controller(vz)
-            vdrag = Gtk.GestureDrag()
-            vdrag.set_button(1)
-            vdrag.connect("drag-begin", self._on_viewer_drag_begin)
-            vdrag.connect("drag-update", self._on_viewer_drag_update)
-            vdrag.connect("drag-end", self._on_viewer_drag_end)
-            host.add_controller(vdrag)
+        self.viewer_picture.set_focusable(True)
+        self.viewer_scroll = self.viewer_picture
 
-        self.viewer_body.add_named(self.viewer_scroll, "image")
+        vmotion = Gtk.EventControllerMotion()
+        vmotion.connect("enter", self._on_viewer_pointer_motion)
+        vmotion.connect("motion", self._on_viewer_pointer_motion)
+        vmotion.connect("leave", self._on_viewer_pointer_leave)
+        self.viewer_picture.add_controller(vmotion)
+
+        vz = Gtk.EventControllerScroll()
+        vz.set_flags(Gtk.EventControllerScrollFlags.VERTICAL)
+        vz.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        vz.connect("scroll", self._on_viewer_scroll)
+        self.viewer_picture.add_controller(vz)
+
+        vdrag = Gtk.GestureDrag()
+        vdrag.set_button(1)
+        vdrag.connect("drag-begin", self._on_viewer_drag_begin)
+        vdrag.connect("drag-update", self._on_viewer_drag_update)
+        vdrag.connect("drag-end", self._on_viewer_drag_end)
+        self.viewer_picture.add_controller(vdrag)
+
+        self.viewer_body.add_named(self.viewer_picture, "image")
 
         self.viewer_video = Gtk.Video()
         self.viewer_video.set_autoplay(True)
@@ -8590,7 +8608,11 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
                 self._compare_b_pixbuf,
                 self._compare_a_pixbuf,
             )
-            self.viewer_picture.queue_draw()
+            self._compare_a_texture, self._compare_b_texture = (
+                self._compare_b_texture,
+                self._compare_a_texture,
+            )
+            self._invalidate_viewer_canvas()
             self._sync_compare_viewer_title()
         self._sync_compare_ui()
 
@@ -8665,46 +8687,31 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
 
         self._stop_inline_video()
         self._viewer_src_pixbuf = None
+        self._viewer_src_texture = None
         self._compare_a_pixbuf = pa
         self._compare_b_pixbuf = pb
+        self._compare_a_texture = Gdk.Texture.new_for_pixbuf(pa)
+        self._compare_b_texture = Gdk.Texture.new_for_pixbuf(pb)
         self._compare_split = 0.5
         self._compare_dragging = False
         self._viewer_item_id = a.id
         self._viewer_open = True
         self._viewer_mode = "compare"
-        self._viewer_zoom_steps = 0
+        self._viewer_zoom = 1.0
+        self._viewer_pan_x = 0.0
+        self._viewer_pan_y = 0.0
         self._viewer_fit = True
+        self._viewer_scale = None
         self._sync_viewer_toolbar()
         self._sync_compare_viewer_title()
         self.viewer_body.set_visible_child_name("image")
         self.center_stack.set_visible_child_name("viewer")
-        cw, ch = self._viewer_fit_canvas_size()
-        self.viewer_picture.set_content_width(cw)
-        self.viewer_picture.set_content_height(ch)
-        self.viewer_picture.set_hexpand(True)
-        self.viewer_picture.set_vexpand(True)
-        self.viewer_picture.set_halign(Gtk.Align.FILL)
-        self.viewer_picture.set_valign(Gtk.Align.FILL)
         try:
             self.viewer_picture.set_cursor_from_name("col-resize")
-            self.viewer_scroll.set_cursor_from_name("col-resize")
         except Exception:
             pass
-        self.viewer_picture.queue_draw()
+        self._invalidate_viewer_canvas()
         self.viewer_picture.grab_focus()
-
-        def _after_map() -> bool:
-            if not self.is_viewer_open() or self._viewer_mode != "compare":
-                return False
-            self._snapshot_viewer_pane()
-            cw2, ch2 = self._viewer_fit_canvas_size()
-            self.viewer_picture.set_content_width(cw2)
-            self.viewer_picture.set_content_height(ch2)
-            self.viewer_picture.queue_draw()
-            return False
-
-        GLib.idle_add(_after_map)
-        GLib.timeout_add(30, _after_map)
         self._record_view_change(before)
 
     def open_inline_viewer(self, item: Item | None = None) -> None:
@@ -8751,6 +8758,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
             return
 
         self._viewer_src_pixbuf = pb
+        self._viewer_src_texture = Gdk.Texture.new_for_pixbuf(pb)
         self.viewer_title.set_text(item.display_name)
         self.viewer_hint.set_text("")
         self._viewer_item_id = item.id
@@ -8759,25 +8767,13 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         self._sync_viewer_toolbar()
         self._viewer_fit = True
         self._viewer_scale = None
-        self._viewer_zoom_steps = 0
-        self._viewer_zoom_last = 0.0
+        self._viewer_zoom = 1.0
+        self._viewer_pan_x = 0.0
+        self._viewer_pan_y = 0.0
         self.viewer_body.set_visible_child_name("image")
         self._apply_viewer_zoom()
         self.center_stack.set_visible_child_name("viewer")
         self.viewer_picture.grab_focus()
-
-        def _after_map() -> bool:
-            if not self.is_viewer_open() or self._viewer_mode != "image":
-                return False
-            self._snapshot_viewer_pane()
-            if self._viewer_zoom_steps <= 0:
-                self._apply_viewer_zoom()
-            self.viewer_picture.queue_draw()
-            self.viewer_picture.grab_focus()
-            return False
-
-        GLib.idle_add(_after_map)
-        GLib.timeout_add(30, _after_map)
         # Keep grid selection in sync for inspector
         self.selected_item = item
         self.update_inspector()
@@ -8795,23 +8791,26 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         self._viewer_out = None
         self._viewer_mode = "image"
         self._viewer_src_pixbuf = None
+        self._viewer_src_texture = None
         self._compare_a_pixbuf = None
         self._compare_b_pixbuf = None
+        self._compare_a_texture = None
+        self._compare_b_texture = None
         self._compare_dragging = False
-        self._viewer_zoom_steps = 0
+        self._viewer_zoom = 1.0
+        self._viewer_pan_x = 0.0
+        self._viewer_pan_y = 0.0
+        self._viewer_pointer = None
         self._viewer_scale = None
-        self._viewer_lock_center = False
-        self._viewer_center_wh = None
         self._stop_inline_video()
         self._sync_viewer_toolbar()
         try:
             self.viewer_body.set_visible_child_name("image")
         except Exception:  # noqa: BLE001
             pass
-        self.viewer_picture.queue_draw()
+        self._invalidate_viewer_canvas()
         try:
             self.viewer_picture.set_cursor_from_name("default")
-            self.viewer_scroll.set_cursor_from_name("default")
         except Exception:
             pass
         self.center_stack.set_visible_child_name("grid")
@@ -8838,7 +8837,8 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
 
         self._stop_inline_video()
         self._viewer_src_pixbuf = None
-        self.viewer_picture.queue_draw()
+        self._viewer_src_texture = None
+        self._invalidate_viewer_canvas()
         try:
             media = Gtk.MediaFile.new_for_filename(str(path))
             try:
@@ -9143,57 +9143,35 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         return None
 
     def _snapshot_viewer_pane(self) -> None:
-        """Record the visible center pane before the image can inflate it."""
-        for wdg in (self.viewer_scroll, self.viewer_body, self.center_stack, self.grid_scroll):
+        """Record the visible center pane dimensions."""
+        for wdg in (self.viewer_picture, self.viewer_body, self.center_stack, self.grid_scroll):
             w = int(wdg.get_allocated_width())
             h = int(wdg.get_allocated_height())
             if w >= 64 and h >= 64:
-                self._viewer_pane = (max(1, w - 8), max(1, h - 8))
+                self._viewer_pane = (w, h)
                 return
 
-    def _viewer_viewport_px(self) -> tuple[int, int]:
+    def _viewer_viewport_px(self) -> tuple[float, float]:
+        w = int(self.viewer_picture.get_width())
+        h = int(self.viewer_picture.get_height())
+        if w >= 32 and h >= 32:
+            self._viewer_pane = (w, h)
+            return float(w), float(h)
         if self._viewer_pane is not None:
-            return self._viewer_pane
+            return float(self._viewer_pane[0]), float(self._viewer_pane[1])
         self._snapshot_viewer_pane()
         if self._viewer_pane is not None:
-            return self._viewer_pane
-        return 1, 1
+            return float(self._viewer_pane[0]), float(self._viewer_pane[1])
+        return 1.0, 1.0
 
-    def _viewer_fit_canvas_size(self) -> tuple[int, int]:
-        """Allocation the fitted image should fill so the DrawingArea actually draws."""
-        w = int(self.viewer_scroll.get_allocated_width())
-        h = int(self.viewer_scroll.get_allocated_height())
-        if w >= 32 and h >= 32:
-            return w, h
-        pw, ph = self._viewer_viewport_px()
-        return max(32, pw), max(32, ph)
-
-    def _on_viewer_scroll_resized(self, *_a) -> None:
-        if not self.is_viewer_open() or self._viewer_mode not in ("image", "compare"):
-            return
-        if self._viewer_zoom_steps > 0:
-            return
-        cw, ch = self._viewer_fit_canvas_size()
-        if (
-            self.viewer_picture.get_content_width() != cw
-            or self.viewer_picture.get_content_height() != ch
-        ):
-            self.viewer_picture.set_content_width(cw)
-            self.viewer_picture.set_content_height(ch)
+    def _invalidate_viewer_canvas(self) -> None:
+        if hasattr(self, "_viewer_paintable"):
+            self._viewer_paintable.invalidate_contents()
+        if hasattr(self, "viewer_picture"):
             self.viewer_picture.queue_draw()
 
-    def _viewer_fit_wh(self) -> tuple[int, int] | None:
-        size = self._viewer_native_size()
-        if size is None:
-            return None
-        pw, ph = self._viewer_viewport_px()
-        fit = min(pw / size[0], ph / size[1])
-        return max(1, int(round(size[0] * fit))), max(1, int(round(size[1] * fit)))
-
     def _viewer_zoom_label(self) -> str:
-        if self._viewer_zoom_steps <= 0:
-            return ""
-        return f"{max(1, int(round((VIEWER_ZOOM_STEP ** self._viewer_zoom_steps) * 100)))}%"
+        return zoom_label(self._viewer_zoom)
 
     def _sync_viewer_toolbar(self) -> None:
         """Image tools vs video save-frame on the focused-item bar."""
@@ -9243,35 +9221,55 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         th = nh * scale
         return (dw - tw) / 2.0, (dh - th) / 2.0, tw, th
 
-    def _paint_fitted_pixbuf(self, cr, pb: GdkPixbuf.Pixbuf, dw: int, dh: int) -> None:
-        nw, nh = int(pb.get_width()), int(pb.get_height())
-        x, y, tw, th = self._fit_pixbuf_rect(nw, nh, dw, dh)
+    def _viewer_scaling_filter(
+        self, nw: int, nh: int, dw: float, dh: float
+    ) -> Gsk.ScalingFilter:
+        try:
+            scale_factor = max(1, int(self.viewer_picture.get_scale_factor()))
+        except Exception:
+            scale_factor = 1
+        if dw * scale_factor < nw or dh * scale_factor < nh:
+            return Gsk.ScalingFilter.TRILINEAR
+        return Gsk.ScalingFilter.LINEAR
+
+    def _append_fitted_texture(
+        self, snapshot: Gdk.Snapshot, tex: Gdk.Texture, dw: float, dh: float
+    ) -> None:
+        nw, nh = int(tex.get_width()), int(tex.get_height())
+        x, y, tw, th = self._fit_pixbuf_rect(nw, nh, int(dw), int(dh))
         if tw <= 0 or th <= 0:
             return
-        cr.save()
-        cr.translate(x, y)
-        cr.scale(tw / max(1, nw), th / max(1, nh))
-        Gdk.cairo_set_source_pixbuf(cr, pb, 0, 0)
-        cr.paint()
-        cr.restore()
+        rect = Graphene.Rect()
+        rect.init(float(x), float(y), float(tw), float(th))
+        snapshot.append_scaled_texture(
+            tex, self._viewer_scaling_filter(nw, nh, tw, th), rect
+        )
 
-    def _on_viewer_draw(self, _area, cr, width: int, height: int, _data) -> None:
+    def _on_viewer_snapshot(
+        self, snapshot: Gdk.Snapshot, width: float, height: float
+    ) -> None:
         if width <= 0 or height <= 0:
             return
+        if width >= 64 and height >= 64:
+            self._viewer_pane = (int(width), int(height))
+
         if self._viewer_mode == "compare":
-            pa = self._compare_a_pixbuf
-            pb = self._compare_b_pixbuf
-            if pa is None or pb is None:
+            ta = self._compare_a_texture
+            tb = self._compare_b_texture
+            if ta is None or tb is None:
                 return
-            split_x = max(1.0, min(float(width - 1), width * float(self._compare_split)))
-            self._paint_fitted_pixbuf(cr, pa, width, height)
-            cr.save()
-            cr.rectangle(split_x, 0, width - split_x, height)
-            cr.clip()
-            self._paint_fitted_pixbuf(cr, pb, width, height)
-            cr.restore()
+            split_x = max(1.0, min(width - 1.0, width * float(self._compare_split)))
+            self._append_fitted_texture(snapshot, ta, width, height)
+            clip = Graphene.Rect()
+            clip.init(split_x, 0.0, max(0.0, width - split_x), height)
+            snapshot.push_clip(clip)
+            self._append_fitted_texture(snapshot, tb, width, height)
+            snapshot.pop()
             from theme import cairo_rgba  # noqa: PLC0415
 
+            strip = Graphene.Rect()
+            strip.init(max(0.0, split_x - 10.0), 0.0, min(width, 20.0), height)
+            cr = snapshot.append_cairo(strip)
             cr.set_source_rgba(*cairo_rgba("foreground", 0.92))
             cr.set_line_width(2)
             cr.move_to(split_x, 0)
@@ -9283,143 +9281,145 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
             cr.set_source_rgba(*cairo_rgba("background", 0.55))
             cr.set_line_width(1)
             cr.stroke()
+            del cr
             return
-        pb = self._viewer_src_pixbuf
-        if pb is None:
+
+        tex = self._viewer_src_texture
+        if tex is None:
             return
-        nw, nh = int(pb.get_width()), int(pb.get_height())
+        nw, nh = int(tex.get_width()), int(tex.get_height())
         if nw <= 0 or nh <= 0:
             return
-        if self._viewer_zoom_steps <= 0:
-            scale = min(width / nw, height / nh)
-            cr.translate((width - nw * scale) / 2.0, (height - nh * scale) / 2.0)
-            cr.scale(scale, scale)
-        else:
-            cr.scale(width / nw, height / nh)
-        Gdk.cairo_set_source_pixbuf(cr, pb, 0, 0)
-        cr.paint()
+        ox, oy, dw, dh, px, py = image_rect(
+            nw, nh, width, height, self._viewer_zoom, self._viewer_pan_x, self._viewer_pan_y
+        )
+        self._viewer_pan_x = px
+        self._viewer_pan_y = py
+        clipped = ox < 0.0 or oy < 0.0 or (ox + dw) > width or (oy + dh) > height
+        if clipped:
+            vp = Graphene.Rect()
+            vp.init(0.0, 0.0, width, height)
+            snapshot.push_clip(vp)
+        rect = Graphene.Rect()
+        rect.init(ox, oy, dw, dh)
+        snapshot.append_scaled_texture(
+            tex, self._viewer_scaling_filter(nw, nh, dw, dh), rect
+        )
+        if clipped:
+            snapshot.pop()
 
     def _apply_viewer_zoom(self) -> None:
-        """Fit, or grow the canvas to fit×1.08^steps and pin the image center."""
-        src = self._viewer_src_pixbuf
-        if src is None:
+        """Sync viewer zoom metadata, cursor, hint label, and trigger a repaint."""
+        nat = self._viewer_native_size()
+        if nat is None:
             self.viewer_hint.set_text(self._viewer_zoom_label())
-            self.viewer_picture.queue_draw()
+            self._invalidate_viewer_canvas()
             return
-        if self._viewer_zoom_steps <= 0:
+        vw, vh = self._viewer_viewport_px()
+        if self._viewer_zoom <= 1.0 + VIEWER_FIT_EPSILON:
+            self._viewer_zoom = 1.0
+            self._viewer_pan_x = 0.0
+            self._viewer_pan_y = 0.0
             self._viewer_fit = True
             self._viewer_scale = None
-            self._viewer_lock_center = False
-            self._viewer_center_wh = None
-            # ScrolledWindow sizes its child from content size. 0×0 never draws.
-            cw, ch = self._viewer_fit_canvas_size()
-            self.viewer_picture.set_content_width(cw)
-            self.viewer_picture.set_content_height(ch)
-            self.viewer_picture.set_hexpand(True)
-            self.viewer_picture.set_vexpand(True)
-            self.viewer_picture.set_halign(Gtk.Align.FILL)
-            self.viewer_picture.set_valign(Gtk.Align.FILL)
-            self.viewer_picture.queue_draw()
-            self._viewer_set_pan_cursor()
-            self.viewer_hint.set_text(self._viewer_zoom_label())
-            return
-        fitted = self._viewer_fit_wh()
-        if fitted is None:
-            return
-        factor = VIEWER_ZOOM_STEP ** self._viewer_zoom_steps
-        w = max(1, int(round(fitted[0] * factor)))
-        h = max(1, int(round(fitted[1] * factor)))
-        nat = self._viewer_native_size()
-        if nat is not None:
-            cap_w = max(1, int(nat[0] * VIEWER_ZOOM_MAX))
-            cap_h = max(1, int(nat[1] * VIEWER_ZOOM_MAX))
-            if w > cap_w or h > cap_h:
-                w, h = cap_w, cap_h
-        self._viewer_fit = False
-        self._viewer_scale = w / max(1, src.get_width())
-        self._viewer_lock_center = True
-        self._viewer_center_wh = (w, h)
-        self.viewer_picture.set_hexpand(False)
-        self.viewer_picture.set_vexpand(False)
-        self.viewer_picture.set_halign(Gtk.Align.START)
-        self.viewer_picture.set_valign(Gtk.Align.START)
-        self.viewer_picture.set_content_width(w)
-        self.viewer_picture.set_content_height(h)
-        self.viewer_picture.queue_draw()
-        self._pin_viewer_center()
+        else:
+            fit = fit_scale_for(nat[0], nat[1], vw, vh)
+            z_max = max_zoom_for(nat[0], nat[1], vw, vh, VIEWER_ZOOM_MAX)
+            self._viewer_zoom = min(z_max, self._viewer_zoom)
+            dw = nat[0] * fit * self._viewer_zoom
+            dh = nat[1] * fit * self._viewer_zoom
+            self._viewer_pan_x, self._viewer_pan_y = clamp_pan(
+                self._viewer_pan_x, self._viewer_pan_y, dw, dh, vw, vh
+            )
+            self._viewer_fit = False
+            self._viewer_scale = fit * self._viewer_zoom
         self._viewer_set_pan_cursor()
         self.viewer_hint.set_text(self._viewer_zoom_label())
+        self._invalidate_viewer_canvas()
 
-    def _viewer_zoom_by(self, factor: float) -> None:
+    def _viewer_zoom_by(
+        self,
+        factor: float,
+        *,
+        anchor_x: float | None = None,
+        anchor_y: float | None = None,
+    ) -> None:
         if not self.is_viewer_open() or self._viewer_mode != "image":
             return
-        if factor > 1:
-            self._viewer_zoom_steps += 1
-        elif self._viewer_zoom_steps > 0:
-            self._viewer_zoom_steps -= 1
+        nat = self._viewer_native_size()
+        if nat is None:
+            return
+        vw, vh = self._viewer_viewport_px()
+        self._viewer_zoom, self._viewer_pan_x, self._viewer_pan_y = zoom_around_point(
+            nat[0],
+            nat[1],
+            vw,
+            vh,
+            self._viewer_zoom,
+            self._viewer_pan_x,
+            self._viewer_pan_y,
+            factor,
+            anchor_x=anchor_x,
+            anchor_y=anchor_y,
+            max_native_scale=VIEWER_ZOOM_MAX,
+        )
         self._apply_viewer_zoom()
-
-    def _pin_viewer_center(self) -> None:
-        """Keep the image center in the pane. Uses known size, not delayed idle."""
-        wh = self._viewer_center_wh
-        if wh is None or self._viewer_zoom_steps <= 0:
-            return
-        img_w, img_h = wh
-        hadj = self.viewer_scroll.get_hadjustment()
-        vadj = self.viewer_scroll.get_vadjustment()
-        pw, ph = self._viewer_viewport_px()
-        if hadj is not None and hadj.get_page_size() > 1:
-            pw = hadj.get_page_size()
-        if vadj is not None and vadj.get_page_size() > 1:
-            ph = vadj.get_page_size()
-        self._viewer_setting_adj = True
-        try:
-            if hadj is not None:
-                self._set_scroll_adj(hadj, (img_w - pw) / 2.0)
-            if vadj is not None:
-                self._set_scroll_adj(vadj, (img_h - ph) / 2.0)
-        finally:
-            self._viewer_setting_adj = False
-
-    def _on_viewer_adj_changed(self, _adj) -> None:
-        if self._viewer_lock_center:
-            self._pin_viewer_center()
-
-    def _on_viewer_adj_value(self, _adj) -> None:
-        if self._viewer_setting_adj or not self._viewer_lock_center:
-            return
-        self._pin_viewer_center()
-
-    @staticmethod
-    def _set_scroll_adj(adj: Gtk.Adjustment, value: float) -> None:
-        lo = adj.get_lower()
-        hi = adj.get_upper() - adj.get_page_size()
-        if hi < lo:
-            hi = lo
-        adj.set_value(max(lo, min(hi, value)))
 
     def _viewer_can_pan(self) -> bool:
         return (
             self.is_viewer_open()
             and self._viewer_mode == "image"
-            and self._viewer_zoom_steps > 0
+            and self._viewer_zoom > 1.0 + VIEWER_FIT_EPSILON
         )
 
     def _viewer_set_pan_cursor(self) -> None:
         name = "grab" if self._viewer_can_pan() else "default"
         try:
             self.viewer_picture.set_cursor_from_name(name)
-            self.viewer_scroll.set_cursor_from_name(name)
         except Exception:
             pass
 
-    def _on_viewer_drag_begin(self, gesture: Gtk.GestureDrag, x: float, _y: float) -> None:
+    def _on_viewer_pointer_motion(self, _c, x: float, y: float) -> None:
+        self._viewer_pointer = (float(x), float(y))
+
+    def _on_viewer_pointer_leave(self, _c) -> None:
+        self._viewer_pointer = None
+
+    def _viewer_scroll_anchor(
+        self, controller: Gtk.EventControllerScroll | None
+    ) -> tuple[float | None, float | None]:
+        if self._viewer_pointer is not None:
+            return self._viewer_pointer
+        if controller is None:
+            return None, None
+        try:
+            ev = controller.get_current_event()
+            if ev is not None:
+                ok, sx, sy = ev.get_position()
+                if ok:
+                    native = self.viewer_picture.get_native()
+                    if native is not None:
+                        _, nx, ny = native.get_surface_transform()
+                        pt = Graphene.Point()
+                        pt.init(float(sx - nx), float(sy - ny))
+                        ok_pt, out_pt = native.compute_point(self.viewer_picture, pt)
+                        if ok_pt:
+                            vw, vh = self._viewer_viewport_px()
+                            if 0.0 <= out_pt.x <= vw and 0.0 <= out_pt.y <= vh:
+                                self._viewer_pointer = (float(out_pt.x), float(out_pt.y))
+                                return self._viewer_pointer
+        except Exception:
+            pass
+        return None, None
+
+    def _on_viewer_drag_begin(self, gesture: Gtk.GestureDrag, x: float, y: float) -> None:
+        self._viewer_pointer = (float(x), float(y))
         if self._viewer_mode == "compare":
             w = max(1, int(self.viewer_picture.get_allocated_width()))
             self._compare_dragging = True
             self._compare_drag_x0 = x
             self._compare_split = max(0.02, min(0.98, x / w))
-            self.viewer_picture.queue_draw()
+            self._invalidate_viewer_canvas()
             try:
                 self.viewer_picture.set_cursor_from_name("col-resize")
             except Exception:
@@ -9429,14 +9429,10 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         if not self._viewer_can_pan():
             gesture.set_state(Gtk.EventSequenceState.DENIED)
             return
-        self._viewer_lock_center = False
-        hadj = self.viewer_scroll.get_hadjustment()
-        vadj = self.viewer_scroll.get_vadjustment()
-        self._viewer_drag_h0 = hadj.get_value()
-        self._viewer_drag_v0 = vadj.get_value()
+        self._viewer_drag_pan_x0 = self._viewer_pan_x
+        self._viewer_drag_pan_y0 = self._viewer_pan_y
         try:
             self.viewer_picture.set_cursor_from_name("grabbing")
-            self.viewer_scroll.set_cursor_from_name("grabbing")
         except Exception:
             pass
         gesture.set_state(Gtk.EventSequenceState.CLAIMED)
@@ -9447,23 +9443,36 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
             self._compare_split = max(
                 0.02, min(0.98, (self._compare_drag_x0 + dx) / w)
             )
-            self.viewer_picture.queue_draw()
+            self._invalidate_viewer_canvas()
             return
-        self._set_scroll_adj(self.viewer_scroll.get_hadjustment(), self._viewer_drag_h0 - dx)
-        self._set_scroll_adj(self.viewer_scroll.get_vadjustment(), self._viewer_drag_v0 - dy)
+        nat = self._viewer_native_size()
+        if nat is None:
+            return
+        vw, vh = self._viewer_viewport_px()
+        fit = fit_scale_for(nat[0], nat[1], vw, vh)
+        dw = nat[0] * fit * self._viewer_zoom
+        dh = nat[1] * fit * self._viewer_zoom
+        self._viewer_pan_x, self._viewer_pan_y = clamp_pan(
+            self._viewer_drag_pan_x0 + dx,
+            self._viewer_drag_pan_y0 + dy,
+            dw,
+            dh,
+            vw,
+            vh,
+        )
+        self._invalidate_viewer_canvas()
 
     def _on_viewer_drag_end(self, _g: Gtk.GestureDrag, _dx: float, _dy: float) -> None:
         self._compare_dragging = False
         if self._viewer_mode == "compare":
             try:
                 self.viewer_picture.set_cursor_from_name("col-resize")
-                self.viewer_scroll.set_cursor_from_name("col-resize")
             except Exception:
                 pass
             return
         self._viewer_set_pan_cursor()
 
-    def _on_viewer_scroll(self, _c, _dx: float, dy: float) -> bool:
+    def _on_viewer_scroll(self, controller, _dx: float, dy: float) -> bool:
         if not self.is_viewer_open():
             return False
         if self._viewer_mode == "compare":
@@ -9472,14 +9481,15 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
             return False
         if dy == 0:
             return False
-        now = time.monotonic()
-        if now - self._viewer_zoom_last < VIEWER_ZOOM_COOLDOWN_S:
-            return True
-        self._viewer_zoom_last = now
-        if dy < 0:
-            self._viewer_zoom_by(VIEWER_ZOOM_STEP)
-        else:
-            self._viewer_zoom_by(1.0 / VIEWER_ZOOM_STEP)
+        surface_units = False
+        if hasattr(Gdk, "ScrollUnit") and hasattr(controller, "get_unit"):
+            try:
+                surface_units = controller.get_unit() == Gdk.ScrollUnit.SURFACE
+            except Exception:
+                surface_units = False
+        factor = scroll_zoom_factor(dy, surface_units=surface_units)
+        ax, ay = self._viewer_scroll_anchor(controller)
+        self._viewer_zoom_by(factor, anchor_x=ax, anchor_y=ay)
         return True
 
     def viewer_toggle_zoom(self, *, larger: bool | None = None) -> None:
@@ -9487,21 +9497,19 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         if not self.is_viewer_open() or self._viewer_mode != "image":
             return
         if larger is None:
-            if self._viewer_zoom_steps <= 0:
-                fitted = self._viewer_fit_wh()
+            if self._viewer_zoom <= 1.0 + VIEWER_FIT_EPSILON:
                 nat = self._viewer_native_size()
-                if fitted and nat and fitted[0] > 0:
-                    rel = nat[0] / fitted[0]
-                    steps = 0
-                    acc = 1.0
-                    while acc * VIEWER_ZOOM_STEP <= rel + 0.001 and steps < 40:
-                        acc *= VIEWER_ZOOM_STEP
-                        steps += 1
-                    self._viewer_zoom_steps = max(1, steps)
-                else:
-                    self._viewer_zoom_steps = 8
+                vw, vh = self._viewer_viewport_px()
+                if nat is not None:
+                    fit = fit_scale_for(nat[0], nat[1], vw, vh)
+                    target = max(VIEWER_ZOOM_STEP, 1.0 / fit) if fit > 0 else 2.0
+                    self._viewer_zoom_by(target / max(1.0, self._viewer_zoom))
+                    return
+                self._viewer_zoom = 2.0
             else:
-                self._viewer_zoom_steps = 0
+                self._viewer_zoom = 1.0
+                self._viewer_pan_x = 0.0
+                self._viewer_pan_y = 0.0
             self._apply_viewer_zoom()
             return
         self._viewer_zoom_by(VIEWER_ZOOM_STEP if larger else 1.0 / VIEWER_ZOOM_STEP)
