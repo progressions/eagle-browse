@@ -7,6 +7,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.1.25] — 2026-11-28
+
+### Fixed
+
+- Inline image viewer zoom now anchors to the mouse cursor, keeps axes centered while narrower than the pane, and preserves drag-pan offsets across zoom steps instead of snapping back to the image center.
+- Removed the 120 ms viewer scroll cooldown, duplicate scroll controller, and `ScrolledWindow` widget relayout on zoom; still images and A|B comparisons now render as viewport-sized GPU `Gsk` scaled textures.
+
 ## [0.1.24] — 2026-11-09
 
 ### Fixed
