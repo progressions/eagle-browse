@@ -758,30 +758,22 @@ class SmartFolderEditor(Gtk.Window):
             return
         parent_id = self._selected_parent_id()
         try:
-            with write_session(self.library.root):
-                if self._folder_id:
-                    node = update_smart_folder_node(
-                        self.library.root,
-                        self._folder_id,
-                        name=name,
-                        conditions=conditions,
-                        parent_id=parent_id,
-                    )
-                    sid = self._folder_id
-                else:
-                    node = create_smart_folder_node(
-                        self.library.root,
-                        name=name,
-                        conditions=conditions,
-                        parent_id=parent_id,
-                    )
-                    sid = str(node["id"])
+            if self._folder_id:
+                sf = self.library.update_smart_folder(
+                    self._folder_id,
+                    name=name,
+                    conditions=conditions,
+                    parent_id=parent_id,
+                )
+                sid = sf.id
+            else:
+                sf = self.library.create_smart_folder(
+                    name=name,
+                    conditions=conditions,
+                    parent_id=parent_id,
+                )
+                sid = sf.id
         except WriteError as exc:
-            self._error_toast(str(exc))
-            return
-        try:
-            self.library.reload_metadata_trees()
-        except Exception as exc:  # noqa: BLE001
             self._error_toast(str(exc))
             return
         if self._on_saved:

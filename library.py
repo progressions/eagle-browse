@@ -11,7 +11,14 @@ from datetime import date
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from config import DEFAULT_LIBRARY, inbox_path, library_path  # noqa: F401
+from config import (  # noqa: F401
+    DEFAULT_LIBRARY,
+    DEFAULT_LIBRARY_SPEC,
+    inbox_path,
+    is_remote_library_spec,
+    library_path,
+    library_spec,
+)
 from write import canonicalize_tags
 
 
@@ -110,6 +117,11 @@ class Item:
     # or other tools. Not part of equality: two parses of the same content
     # compare equal even if the file was rewritten.
     meta_stamp: tuple[int, int, int, int] | None = field(default=None, compare=False)
+    # Remote library metadata (populated when served by RemoteEagleLibrary).
+    is_remote: bool = False
+    remote_path: str | None = None
+    remote_has_thumb: bool = False
+    remote_has_media: bool = False
 
     @property
     def display_name(self) -> str:
@@ -126,6 +138,15 @@ class Item:
     @property
     def is_audio(self) -> bool:
         return self.ext_lower in AUDIO_EXTS
+
+    @property
+    def has_media(self) -> bool:
+        if self.is_remote:
+            return bool(self.remote_has_media)
+        try:
+            return bool(self.path and self.path.is_file())
+        except OSError:
+            return False
 
 
 @dataclass(slots=True)
@@ -482,6 +503,8 @@ def eval_smart_conditions(item: Item, conditions: list[dict[str, Any]]) -> bool:
 
 
 class EagleLibrary:
+    is_remote: bool = False
+
     def __init__(self, root: Path | str | None = None):
         self.root = Path(root or os.environ.get("EAGLE_LIBRARY", DEFAULT_LIBRARY)).expanduser()
         self.folders: list[Folder] = []
@@ -502,6 +525,57 @@ class EagleLibrary:
         self._duration_probe_failures: dict[str, tuple[int, float]] = {}
         # Stamp of the library metadata.json last parsed into folder trees
         self._tree_stamp: tuple[int, int, int, int] | None = None
+
+    def display_location(self) -> str:
+        return str(self.root)
+
+    def has_media(self, item: Item) -> bool:
+        return item.has_media
+
+    def cached_local_media(self, item: Item) -> Path | None:
+        """Return a local media path if already available without network I/O."""
+        try:
+            if item.path and item.path.is_file():
+                return item.path
+        except OSError:
+            pass
+        return None
+
+    def ensure_local_thumb(self, item: Item) -> Path | None:
+        """Return a local thumbnail path (or image fallback), fetching if remote."""
+        if item.thumb is not None:
+            return item.thumb
+        if item.is_image:
+            return item.path
+        return None
+
+    def ensure_local_media(self, item: Item) -> Path | None:
+        """Return a local media file path, downloading into cache if remote."""
+        try:
+            if item.path and item.path.is_file():
+                return item.path
+        except OSError:
+            pass
+        return None
+
+    def media_url_for(self, item: Item) -> str | None:
+        """HTTP(S) URL for streaming media when remote, else None."""
+        return None
+
+    def thumb_cache_key(self, item: Item, size: int) -> str | None:
+        """Stable key for decoded grid/inspector thumbnail textures."""
+        p: Path | None = item.thumb if item.thumb is not None else (item.path if item.is_image else None)
+        if p is None:
+            return None
+        path_str = str(p)
+        try:
+            mt = os.path.getmtime(path_str)
+        except OSError:
+            mt = 0.0
+        return f"{path_str}@{size}@{mt:.3f}"
+
+    def promptforge_path_for(self, item: Item) -> str:
+        return item.remote_path or str(item.path)
 
     def _clear_derived_caches(self) -> None:
         """Drop derived caches and bump generation. Caller must hold ``_lock``."""
@@ -1240,6 +1314,80 @@ class EagleLibrary:
             self._clear_derived_caches()
         return folder
 
+    def create_smart_folder(
+        self,
+        name: str,
+        *,
+        conditions: list[dict[str, Any]],
+        parent_id: str | None = None,
+        description: str = "",
+    ) -> SmartFolder:
+        """Persist a new smart folder and reload folder trees."""
+        from write import create_smart_folder_node, write_session
+
+        with write_session(self.root):
+            node = create_smart_folder_node(
+                self.root,
+                name=name,
+                conditions=conditions,
+                parent_id=parent_id,
+                description=description,
+            )
+            self.reload_metadata_trees()
+        return self.smart_folders_by_id[node["id"]]
+
+    def update_smart_folder(
+        self,
+        smart_id: str,
+        *,
+        name: str | None = None,
+        conditions: list[dict[str, Any]] | None = None,
+        parent_id: str | None | object = ...,
+        description: str | None = None,
+    ) -> SmartFolder:
+        """Update an existing smart folder and reload folder trees."""
+        from write import update_smart_folder_node, write_session
+
+        with write_session(self.root):
+            update_smart_folder_node(
+                self.root,
+                smart_id,
+                name=name,
+                conditions=conditions,
+                parent_id=parent_id,  # type: ignore[arg-type]
+                description=description,
+            )
+            self.reload_metadata_trees()
+        return self.smart_folders_by_id[smart_id]
+
+    def delete_smart_folder(self, smart_id: str) -> int:
+        """Delete a smart folder (and its descendants); return removed count."""
+        from write import _count_smart_subtree, delete_smart_folder_node, write_session
+
+        with write_session(self.root):
+            removed = delete_smart_folder_node(self.root, smart_id)
+            self.reload_metadata_trees()
+        return _count_smart_subtree(removed) if isinstance(removed, dict) else 1
+
+    def move_smart_folder(
+        self,
+        smart_id: str,
+        *,
+        target_id: str | None = None,
+        place: str = "after",
+    ) -> None:
+        """Move a smart folder before/after *target_id* or first among roots."""
+        from write import move_smart_folder_node, write_session
+
+        with write_session(self.root):
+            move_smart_folder_node(
+                self.root,
+                smart_id,
+                target_id=target_id,
+                place=place,
+            )
+            self.reload_metadata_trees()
+
     def set_items_deleted(
         self, item_ids: list[str], *, deleted: bool
     ) -> tuple[list[str], list[str]]:
@@ -1531,3 +1679,35 @@ class EagleLibrary:
             self._refresh_item_derived(item)
             self._clear_derived_caches()
         return item
+
+
+def open_library(
+    spec: Path | str | None = None,
+    *,
+    token: str | None = None,
+    cache_dir: Path | str | None = None,
+    cache_bytes: int | None = None,
+) -> EagleLibrary:
+    """Open either a local EagleLibrary or a RemoteEagleLibrary from *spec*.
+
+    When *spec* is None, consults ``EAGLE_LIBRARY`` and ``config.toml``
+    (via :func:`config.load_settings`).
+    """
+    from config import load_settings
+
+    settings = load_settings()
+    chosen: str | Path = spec if spec is not None else settings.library_spec
+    if is_remote_library_spec(chosen):
+        from remote_library import RemoteEagleLibrary
+
+        return RemoteEagleLibrary(
+            str(chosen),
+            token=token if token is not None else settings.remote_token,
+            cache_dir=cache_dir if cache_dir is not None else settings.remote_cache_dir,
+            cache_bytes=(
+                cache_bytes
+                if cache_bytes is not None
+                else settings.remote_cache_mb * 1024 * 1024
+            ),
+        )
+    return EagleLibrary(chosen)

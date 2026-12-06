@@ -15,6 +15,7 @@ QUEUE_PATH = "/api/v1/video_queue"
 DEFAULT_BASES = (
     "http://promptforge.local:4000",
     "http://ginger.local:4000",
+    "http://ginger:4000",
     "http://192.168.40.126:4000",
 )
 
@@ -143,11 +144,14 @@ def _post(url: str, payload: dict[str, Any], *, token: str | None) -> tuple[int,
 
 def post_upscale(item: Any) -> UpscaleResult:
     """POST one upscale job. Safe to call from a worker thread."""
-    path = getattr(item, "path", None)
-    try:
-        missing = path is None or not path.is_file()
-    except Exception:  # noqa: BLE001
-        missing = True
+    if getattr(item, "is_remote", False):
+        missing = not bool(getattr(item, "remote_has_media", False))
+    else:
+        path = getattr(item, "path", None)
+        try:
+            missing = path is None or not path.is_file()
+        except Exception:  # noqa: BLE001
+            missing = True
     if missing:
         return UpscaleResult(STATUS_FILE_MISSING, "File missing")
 
@@ -159,6 +163,7 @@ def post_upscale(item: Any) -> UpscaleResult:
     if job is None:
         return UpscaleResult(STATUS_UNSUPPORTED, "Upscale is for stills and videos")
 
+    image_path = getattr(item, "remote_path", None) or str(item.path)
     payload = {
         "type": job.type,
         "host": job.host,
@@ -166,7 +171,7 @@ def post_upscale(item: Any) -> UpscaleResult:
         "slug": job.prefix,
         "status": "queued",
         "eagle_id": str(item.id),
-        "image_path": str(item.path),
+        "image_path": str(image_path),
         "prefix": job.prefix,
         "prompt_text": job.prompt_text,
         "seconds": 5,

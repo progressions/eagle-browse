@@ -1,6 +1,6 @@
 # Maintainer: Isaac Priestley <progressions@gmail.com>
 pkgname=eagle-browse
-pkgver=0.1.25
+pkgver=0.1.26
 pkgrel=1
 pkgdesc="Keyboard-first GTK browser and tools for an Eagle.cool library"
 arch=('any')
@@ -64,6 +64,8 @@ package() {
     "$pkgdir/usr/share/applications/eagle-browse.desktop"
   install -Dm644 eagle-inbox-watch.service \
     "$pkgdir/usr/lib/systemd/user/eagle-inbox-watch.service"
+  install -Dm644 eagle-server.service \
+    "$pkgdir/usr/lib/systemd/user/eagle-server.service"
   install -Dm644 config.toml.example \
     "$pkgdir/usr/share/doc/eagle-browse/config.toml.example"
   install -Dm644 docs/API.md docs/SMART_FOLDERS.md \

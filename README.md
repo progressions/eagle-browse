@@ -86,13 +86,46 @@ The window chrome opens immediately. The library scan (tens of thousands of item
 eagle-browse
 ```
 
-Or point at another library:
+Or point at another library (local directory or remote `eagle-server` URL):
 
 ```bash
 EAGLE_LIBRARY=/path/to/Something.library eagle-browse
 # or
 eagle-browse /path/to/Something.library
+# or remote over Tailscale:
+EAGLE_LIBRARY=http://ginger:41596 eagle-browse
 ```
+
+### Remote library over Tailscale
+
+Avoid syncing a multi-hundred-GB library onto secondary machines by serving it
+from the primary host over Tailscale:
+
+1. On the host with the local library (e.g. `ginger`), enable `eagle-server`:
+
+   ```bash
+   systemctl --user enable --now eagle-server.service
+   ```
+
+   By default the unit binds exclusively to the host's Tailscale IPv4 address on
+   port `41596` (`--bind-tailscale`). Set `EAGLE_SERVER_TOKEN` in
+   `~/.config/eagle-browse/environment` if you also want Bearer authentication.
+
+2. On the client machine (e.g. `jack`), point `~/.config/eagle-browse/config.toml`
+   at the server:
+
+   ```toml
+   library = "http://ginger:41596"
+   # remote_token = "..."
+   # remote_cache_mb = 2048
+   ```
+
+Both `eagle-browse` and `eagle-api` work against the remote server. Thumbnails
+and full files download on demand into a byte-bounded local LRU cache under
+`~/.cache/eagle-browse/remote/`, videos stream with HTTP byte-range seeking,
+Copy Path copies real local cached file paths, and triage writes (rating, tags,
+folders, delete/restore, rename, notes, smart folders, sets) execute safely
+through the server host's `LibraryLock`.
 
 Default library: `~/Dropbox/ISAAC/GENNIE/Eunbi.library`
 

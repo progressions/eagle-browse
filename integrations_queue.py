@@ -318,6 +318,8 @@ def _post_json(path: str, payload: dict[str, Any]) -> IntegrationResult:
 
 
 def _file_missing(item: Any) -> bool:
+    if getattr(item, "is_remote", False):
+        return not bool(getattr(item, "remote_has_media", False))
     path = getattr(item, "path", None)
     try:
         return path is None or not path.is_file()

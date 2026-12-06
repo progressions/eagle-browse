@@ -7,6 +7,20 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.1.26] — 2026-12-06
+
+### Added
+
+- Remote library mode over Tailscale HTTP (Phase 1, #712):
+  - New `eagle-server` headless HTTP library daemon (`--bind-tailscale`, optional Bearer token auth, cached gzipped `/v1/snapshot`, incremental `/v1/changes` delta feed, ETag/304 thumbnails, HTTP byte-range `206` video streaming, and `LibraryLock`-protected mutations) plus `eagle-server.service` systemd user unit.
+  - `eagle-browse` and `eagle-api` accept `http(s)://` URLs via `EAGLE_LIBRARY`, CLI argument, or `library = "http://ginger:41596"` in `~/.config/eagle-browse/config.toml`.
+  - Bounded local LRU disk cache (`~/.cache/eagle-browse/remote/`, configurable via `remote_cache_mb`) for remote thumbnails and on-demand media; Copy Path caches locally with the real filename so browser uploads and local editors work seamlessly.
+  - Remote triage writes (ratings, tags, folders/auto-tags, delete/restore, rename, notes, sets, smart-folder CRUD) and PromptForge queue integrations run safely through the host library.
+
+### Fixed
+
+- `eagle-api --library <path-or-url> <subcommand>` no longer lets the subcommand's shared `--library` default overwrite a `--library` flag passed before the subcommand.
+
 ## [0.1.25] — 2026-11-28
 
 ### Fixed

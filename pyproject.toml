@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "eagle-browse"
-version = "0.1.25"
+version = "0.1.26"
 description = "Keyboard-first GTK browser and tools for an Eagle.cool library"
 readme = "README.md"
 requires-python = ">=3.11"
@@ -15,6 +15,7 @@ authors = [{name = "Isaac Priestley"}]
 eagle-browse = "app:main"
 eagle-api = "cli:main"
 eagle-inbox-watch = "inbox_watch:main"
+eagle-server = "server:main"
 
 [tool.setuptools]
 py-modules = [
@@ -36,7 +37,10 @@ py-modules = [
   "picker",
   "pixbuf_io",
   "promptforge_stamp",
+  "remote_library",
+  "remote_protocol",
   "resources",
+  "server",
   "sets",
   "smart_folder_editor",
   "shutdown_gate",
