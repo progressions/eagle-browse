@@ -22,7 +22,7 @@ import sys
 from typing import Any
 
 from api import EagleAPI, _UNSET, build_parser as _api_build_parser
-from library import DEFAULT_LIBRARY
+from library import DEFAULT_LIBRARY, DEFAULT_LIBRARY_SPEC
 from write import WriteError
 
 
@@ -317,8 +317,8 @@ environment:
     )
     p.add_argument(
         "--library",
-        default=os.environ.get("EAGLE_LIBRARY", str(DEFAULT_LIBRARY)),
-        help="Path to .library directory",
+        default=os.environ.get("EAGLE_LIBRARY") or str(DEFAULT_LIBRARY_SPEC),
+        help="Path to .library directory or remote http(s):// server URL",
     )
     p.add_argument(
         "--json",
@@ -336,7 +336,7 @@ environment:
     shared.add_argument("--compact", action="store_true", help=argparse.SUPPRESS)
     shared.add_argument(
         "--library",
-        default=os.environ.get("EAGLE_LIBRARY", str(DEFAULT_LIBRARY)),
+        default=os.environ.get("EAGLE_LIBRARY") or str(DEFAULT_LIBRARY_SPEC),
         help=argparse.SUPPRESS,
     )
 

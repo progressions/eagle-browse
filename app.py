@@ -44,7 +44,12 @@ from filters import (  # noqa: E402
     parse_filter_date,
     rating_chip_label,
 )
-from config import DEFAULT_LIBRARY, inbox_path  # noqa: E402
+from config import (  # noqa: E402
+    DEFAULT_LIBRARY,
+    DEFAULT_LIBRARY_SPEC,
+    inbox_path,
+    is_remote_library_spec,
+)
 from pixbuf_io import pixbuf_from_path as _pixbuf_from_path  # noqa: E402
 from library import (  # noqa: E402
     EagleLibrary,
@@ -53,6 +58,7 @@ from library import (  # noqa: E402
     QueryCancelled,
     SmartFolder,
     eval_smart_conditions,
+    open_library,
 )
 from latest_job import LatestJobWorker  # noqa: E402
 from sets import (  # noqa: E402
@@ -137,6 +143,7 @@ G_PREFIX_TIMEOUT_MS = 800
 EXTERNAL_REFRESH_DEBOUNCE_MS = 400  # coalesce bursts of mtime.json writes
 EXTERNAL_REFRESH_FOCUS_DELAY_MS = 100  # window regained focus
 EXTERNAL_REFRESH_INTERVAL_S = 30.0  # safety net for writers that skip mtime.json
+REMOTE_REFRESH_INTERVAL_S = 5.0  # incremental /v1/changes poll for remote libraries
 # Staging handoff (copy out of library — never writes into .library)
 DEFAULT_STAGE_DIR = Path.home() / "Dropbox/ISAAC/GENNIE/Eunbi/outbox"
 # Sidebar expand/selection — survives close / crash
@@ -341,7 +348,12 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         # Default under a typical Omarchy scrolling-layout column (~1230px
         # on Ginger at 1.5x). A larger default plus GridView min_columns=4
         # made the window wider than the column and clipped the inspector.
-        super().__init__(application=app, title="Eagle Browse", default_width=1200, default_height=800)
+        title = (
+            f"Eagle Browse — {library.display_location()}"
+            if getattr(library, "is_remote", False)
+            else "Eagle Browse"
+        )
+        super().__init__(application=app, title=title, default_width=1200, default_height=800)
         self.set_size_request(720, 400)
         mark_gui_running()
         self.library = library
@@ -436,6 +448,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         self._trim_exporting = False
         self._viewer_in: float | None = None
         self._viewer_out: float | None = None
+        self._viewer_load_gen = 0
         # Inbox signal: watcher writes this after each new import
         self._inbox_signal_path = self.library.root / INBOX_SIGNAL_FILENAME
         self._inbox_signal_ts = 0.0
@@ -972,6 +985,8 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
                     self._on_library_load_failed(err)
                     return False
                 self._library_ready = True
+                if getattr(self.library, "is_remote", False):
+                    self.set_title(f"Eagle Browse — {self.library.display_location()}")
                 self.search.set_sensitive(True)
                 if self.center_stack.get_visible_child_name() == "loading":
                     self.center_stack.set_visible_child_name("grid")
@@ -1611,7 +1626,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         return sorted(sizes, reverse=True)
 
     def _reuse_grid_thumb_texture(
-        self, path: str, need: int
+        self, target: Item | str, need: int
     ) -> Gdk.Texture | None:
         """Return a cached grid thumb if any decoded size is >= *need*."""
         sizes = self._thumb_sizes_for_reuse()
@@ -1626,12 +1641,18 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
                 order.append(s)
         with _thumb_lock:
             for size in order:
-                cached = _thumb_cache.get(_thumb_cache_key(path, size))
+                if isinstance(target, Item):
+                    key = self.library.thumb_cache_key(target, size)
+                    if key is None:
+                        return None
+                else:
+                    key = _thumb_cache_key(target, size)
+                cached = _thumb_cache.get(key)
                 if cached is not None:
                     return cached
         return None
 
-    def _set_inspector_preview(self, path: str | None) -> None:
+    def _set_inspector_preview(self, target: Item | str | None) -> None:
         """Load inspector thumbnail scaled to the fixed preview box.
 
         Full-resolution textures make Gtk.Picture report a huge natural size,
@@ -1643,12 +1664,15 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         """
         self._insp_preview_gen += 1
         gen = self._insp_preview_gen
-        if not path:
+        if not target:
+            self.insp_picture.set_paintable(None)
+            return
+        if isinstance(target, Item) and self.library.thumb_cache_key(target, 64) is None:
             self.insp_picture.set_paintable(None)
             return
         size = int(getattr(self, "_insp_preview_px", 180) or 180)
 
-        reused = self._reuse_grid_thumb_texture(path, size)
+        reused = self._reuse_grid_thumb_texture(target, size)
         if reused is not None:
             self.insp_picture.set_paintable(reused)
             return
@@ -1657,7 +1681,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         # a new selection while decode runs. Rapid nav coalesces to one job.
         self.insp_picture.set_paintable(None)
         with _insp_preview_lock:
-            self._insp_preview_pending = (path, gen, size)
+            self._insp_preview_pending = (target, gen, size)
             if self._insp_preview_inflight:
                 return
             self._insp_preview_inflight = True
@@ -1670,14 +1694,20 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
                     if job is None:
                         self._insp_preview_inflight = False
                         return
-                job_path, job_gen, job_size = job
+                job_target, job_gen, job_size = job
                 if job_gen != self._insp_preview_gen:
                     continue
                 # Prefer a grid thumb that landed while we waited.
-                reused_tex = self._reuse_grid_thumb_texture(job_path, job_size)
+                reused_tex = self._reuse_grid_thumb_texture(job_target, job_size)
                 pix = None
                 if reused_tex is None:
-                    pix = _pixbuf_from_path(job_path, job_size, job_size)
+                    if isinstance(job_target, Item):
+                        local_p = self.library.ensure_local_thumb(job_target)
+                        job_path = str(local_p) if local_p is not None else None
+                    else:
+                        job_path = str(job_target)
+                    if job_path:
+                        pix = _pixbuf_from_path(job_path, job_size, job_size)
 
                 def apply(
                     g: int = job_gen,
@@ -1802,22 +1832,24 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
             if it.size:
                 bits.append(self._fmt_size(it.size))
             self.insp_subtitle.set_text(" · ".join(bits))
-            self.insp_path.set_text(str(it.path))
-            self._set_inspector_preview(_thumb_path_for(it))
+            self.insp_path.set_text(str(it.remote_path or it.path))
+            self._set_inspector_preview(it)
+            has_media = self.library.has_media(it)
+            is_remote = bool(self.library.is_remote)
             if hasattr(self, "crop_btn"):
                 self.crop_btn.set_sensitive(
-                    bool((it.is_image or it.is_audio) and it.path.is_file())
+                    bool((not is_remote) and (it.is_image or it.is_audio) and has_media)
                 )
             if hasattr(self, "upscale_btn"):
                 self.upscale_btn.set_sensitive(
-                    bool((it.is_image or it.is_video) and it.path.is_file())
+                    bool((it.is_image or it.is_video) and has_media)
                 )
-            can_rename = bool(it.item_dir and it.path.is_file())
+            can_rename = bool(has_media and (is_remote or it.item_dir))
             if hasattr(self, "insp_rename_btn"):
                 self.insp_rename_btn.set_sensitive(can_rename)
             if hasattr(self, "crop_916_btn"):
                 self.crop_916_btn.set_sensitive(
-                    bool(it.is_video and it.path.is_file())
+                    bool((not is_remote) and it.is_video and has_media)
                 )
         else:
             self.insp_title.set_text(f"{n} assets selected")
@@ -1832,7 +1864,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
                 self.insp_dims.set_text("")
             self.insp_subtitle.set_text("Showing values shared by all")
             self.insp_path.set_text("")
-            self._set_inspector_preview(_thumb_path_for(items[0]))
+            self._set_inspector_preview(items[0])
             if hasattr(self, "crop_btn"):
                 self.crop_btn.set_sensitive(False)
             if hasattr(self, "upscale_btn"):
@@ -1840,7 +1872,11 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
             if hasattr(self, "insp_rename_btn"):
                 self.insp_rename_btn.set_sensitive(False)
             if hasattr(self, "crop_916_btn"):
-                vids = [it for it in items if it.is_video and it.path.is_file()]
+                vids = (
+                    []
+                    if self.library.is_remote
+                    else [it for it in items if it.is_video and self.library.has_media(it)]
+                )
                 self.crop_916_btn.set_sensitive(bool(vids))
 
         # Rating commonality — stars carry the value; note only for mixed
@@ -2444,19 +2480,16 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
     def _move_smart_folder(
         self, src_id: str, dest_id: str | None, place: str
     ) -> None:
-        from write import WriteError, move_smart_folder_node, write_session
+        from write import WriteError
 
         before = self.library.smart_folders_by_id.get(src_id)
         old_parent = before.parent_id if before else None
         try:
-            with write_session(self.library.root):
-                move_smart_folder_node(
-                    self.library.root,
-                    src_id,
-                    target_id=dest_id,
-                    place=place,
-                )
-            self.library.reload_metadata_trees()
+            self.library.move_smart_folder(
+                src_id,
+                target_id=dest_id,
+                place=place,
+            )
         except WriteError as exc:
             self._toast(str(exc))
             return
@@ -4019,8 +4052,8 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         list_item._thumb_gen = getattr(list_item, "_thumb_gen", 0) + 1  # type: ignore[attr-defined]
         gen = list_item._thumb_gen  # type: ignore[attr-defined]
 
-        path = _thumb_path_for(item)
-        if path is None:
+        cache_key = self.library.thumb_cache_key(item, size)
+        if cache_key is None:
             picture.set_paintable(None)
             picture.set_visible(False)
             if item.is_video:
@@ -4032,7 +4065,6 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
             icon.set_visible(True)
             return
 
-        cache_key = _thumb_cache_key(path, size)
         with _thumb_lock:
             cached = _thumb_cache.get(cache_key)
         if cached is not None:
@@ -4063,7 +4095,12 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
             return
 
         def work() -> None:
-            pixbuf = _decode_square_pixbuf(path, size)
+            local_thumb = self.library.ensure_local_thumb(item)
+            pixbuf = (
+                _decode_square_pixbuf(str(local_thumb), size)
+                if local_thumb is not None
+                else None
+            )
 
             def apply() -> bool:
                 texture = None
@@ -4513,23 +4550,81 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         self._toast(f"Selection cleared · was {n}")
         return True
 
+    def _with_local_media(
+        self,
+        items: list[Item],
+        *,
+        on_ready: Callable[[list[tuple[Item, Path | None]]], None],
+        label: str = "Downloading",
+    ) -> None:
+        """Resolve local paths for *items*, downloading off-thread when remote."""
+        lib = getattr(self, "library", None)
+        if lib is None or not getattr(lib, "is_remote", False):
+            resolved: list[tuple[Item, Path | None]] = []
+            for it in items:
+                if lib is not None and hasattr(lib, "ensure_local_media"):
+                    lp = lib.ensure_local_media(it)
+                else:
+                    p = getattr(it, "path", None)
+                    lp = p if p is not None and p.is_file() else None
+                resolved.append((it, lp))
+            on_ready(resolved)
+            return
+        cached: list[tuple[Item, Path | None]] = []
+        missing_any = False
+        for it in items:
+            lp = lib.cached_local_media(it)
+            cached.append((it, lp))
+            if lp is None and lib.has_media(it):
+                missing_any = True
+        if not missing_any:
+            on_ready(cached)
+            return
+        noun = items[0].display_name if len(items) == 1 else f"{len(items)} files"
+        self._toast(f"{label} {noun}…")
+
+        def work() -> None:
+            out: list[tuple[Item, Path | None]] = []
+            for it in items:
+                if self._shutdown.is_set():
+                    return
+                out.append((it, lib.ensure_local_media(it)))
+
+            def done() -> bool:
+                if self._shutdown.is_set():
+                    return False
+                on_ready(out)
+                return False
+
+            self._ui_idle(done)
+
+        threading.Thread(target=work, name="eagle-remote-fetch", daemon=True).start()
+
     def copy_selected_path(self) -> None:
         """Copy focused path, or all selected paths if multi-selected."""
         items = self._effective_hand_off_items()
         if not items:
             self._toast("Nothing selected")
             return
-        if len(items) > 1:
-            text = "\n".join(str(it.path.resolve()) for it in items)
-            if not self._clipboard_set_text(text):
+
+        def finish(resolved: list[tuple[Item, Path | None]]) -> None:
+            paths = [p.resolve() for _it, p in resolved if p is not None]
+            if not paths:
+                self._toast("File missing")
                 return
-            self._toast(f"Copied {len(items)} paths")
-            return
-        path = str(items[0].path)
-        if not self._clipboard_set_text(path):
-            return
-        # Hint for GTK/Omarchy file pickers (website uploads, etc.)
-        self._toast("Copied · Ctrl+L in file dialog, paste path, Enter")
+            if len(paths) > 1:
+                text = "\n".join(str(p) for p in paths)
+                if not self._clipboard_set_text(text):
+                    return
+                self._toast(f"Copied {len(paths)} paths")
+                return
+            path = str(paths[0])
+            if not self._clipboard_set_text(path):
+                return
+            # Hint for GTK/Omarchy file pickers (website uploads, etc.)
+            self._toast("Copied · Ctrl+L in file dialog, paste path, Enter")
+
+        self._with_local_media(items, on_ready=finish, label="Caching")
 
     def copy_selected_ids(self) -> None:
         """Copy Eagle item id(s) — plain `y`. Safe to paste into agent CLIs (not a file path)."""
@@ -4564,24 +4659,27 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
             self._toast("Select an image, video, or audio file")
 
     def open_images_in_photosuite(self, items: list[Item]) -> None:
-        paths = [str(it.path.resolve()) for it in items if it.path.is_file()]
-        if not paths:
-            self._toast("File missing")
-            return
-        exe = shutil.which("photosuite")
-        if not exe:
-            local = Path.home() / "bin/photosuite"
-            if local.is_file() and os.access(local, os.X_OK):
-                exe = str(local)
-        if not exe:
-            self._toast("PhotoSuite not found (install photosuite or ~/bin/photosuite)")
-            return
-        if not _spawn_detached([exe, *paths]):
-            self._toast("Could not open PhotoSuite")
-            return
-        missing = len(items) - len(paths)
-        suffix = f" ({missing} missing)" if missing else ""
-        self._toast(f"PhotoSuite · {len(paths)} image{'s' if len(paths) != 1 else ''}{suffix}")
+        def finish(resolved: list[tuple[Item, Path | None]]) -> None:
+            paths = [str(p.resolve()) for _it, p in resolved if p is not None and p.is_file()]
+            if not paths:
+                self._toast("File missing")
+                return
+            exe = shutil.which("photosuite")
+            if not exe:
+                local = Path.home() / "bin/photosuite"
+                if local.is_file() and os.access(local, os.X_OK):
+                    exe = str(local)
+            if not exe:
+                self._toast("PhotoSuite not found (install photosuite or ~/bin/photosuite)")
+                return
+            if not _spawn_detached([exe, *paths]):
+                self._toast("Could not open PhotoSuite")
+                return
+            missing = len(items) - len(paths)
+            suffix = f" ({missing} missing)" if missing else ""
+            self._toast(f"PhotoSuite · {len(paths)} image{'s' if len(paths) != 1 else ''}{suffix}")
+
+        EagleBrowseWindow._with_local_media(self, items, on_ready=finish, label="Downloading")
 
     def open_selected_in_clip_editor(self, *, new_project: bool = False, items: list[Item] | None = None) -> None:
         """Shift+E adds all selected video/audio to the current clip-editor project.
@@ -4593,46 +4691,50 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         if not items:
             self._toast("Nothing selected")
             return
-        pairs: list[tuple[str, str]] = []
-        skipped_stills = 0
-        missing = 0
-        for it in items:
-            flag = media_flag(is_video=it.is_video, is_audio=it.is_audio)
-            if flag is None:
-                skipped_stills += 1
-                continue
-            if not it.path.is_file():
-                missing += 1
-                continue
-            pairs.append((flag, str(it.path.resolve())))
-        if not pairs:
-            if missing and not skipped_stills:
+        clips = [it for it in items if media_flag(is_video=it.is_video, is_audio=it.is_audio) is not None]
+        skipped_stills = len(items) - len(clips)
+        if not clips:
+            self._toast("Clip editor is for video or audio")
+            return
+
+        def finish(resolved: list[tuple[Item, Path | None]]) -> None:
+            pairs: list[tuple[str, str]] = []
+            missing = 0
+            for it, lp in resolved:
+                flag = media_flag(is_video=it.is_video, is_audio=it.is_audio)
+                if flag is None:
+                    continue
+                if lp is None or not lp.is_file():
+                    missing += 1
+                    continue
+                pairs.append((flag, str(lp.resolve())))
+            if not pairs:
                 self._toast("File missing")
+                return
+            exe = shutil.which("clip-editor")
+            if not exe:
+                bundled = Path.home() / "tech/clip-editor/clip-editor"
+                exe = str(bundled) if bundled.is_file() else None
+            if not exe:
+                self._toast("clip-editor not found")
+                return
+            cmd = clip_editor_argv(exe, pairs, new_project=new_project)
+            if not _spawn_detached(cmd):
+                self._toast("Could not open clip editor")
+                return
+            n = len(pairs)
+            extra = []
+            if skipped_stills:
+                extra.append(f"{skipped_stills} stills skipped")
+            if missing:
+                extra.append(f"{missing} missing")
+            suffix = f" ({', '.join(extra)})" if extra else ""
+            if new_project:
+                self._toast(f"Editor new · {n} clip{'s' if n != 1 else ''}{suffix}")
             else:
-                self._toast("Clip editor is for video or audio")
-            return
-        exe = shutil.which("clip-editor")
-        if not exe:
-            bundled = Path.home() / "tech/clip-editor/clip-editor"
-            exe = str(bundled) if bundled.is_file() else None
-        if not exe:
-            self._toast("clip-editor not found")
-            return
-        cmd = clip_editor_argv(exe, pairs, new_project=new_project)
-        if not _spawn_detached(cmd):
-            self._toast("Could not open clip editor")
-            return
-        n = len(pairs)
-        extra = []
-        if skipped_stills:
-            extra.append(f"{skipped_stills} stills skipped")
-        if missing:
-            extra.append(f"{missing} missing")
-        suffix = f" ({', '.join(extra)})" if extra else ""
-        if new_project:
-            self._toast(f"Editor new · {n} clip{'s' if n != 1 else ''}{suffix}")
-        else:
-            self._toast(f"Editor add · {n} clip{'s' if n != 1 else ''}{suffix}")
+                self._toast(f"Editor add · {n} clip{'s' if n != 1 else ''}{suffix}")
+
+        self._with_local_media(clips, on_ready=finish, label="Downloading")
 
     def reveal_selected_in_files(self) -> None:
         """Open Nautilus with the focused (or first marked) file selected."""
@@ -4640,40 +4742,56 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         if not items:
             self._toast("Nothing selected")
             return
-        path = str(items[0].path.resolve())
-        # Prefer selecting the file; fall back to opening its folder
-        commands = [
-            ["nautilus", "--select", path],
-            ["xdg-open", str(Path(path).parent)],
-        ]
-        for cmd in commands:
-            if not _spawn_detached(cmd):
-                continue
-            if cmd[0] == "nautilus":
-                self._toast("Opened in Files · drag into the upload dialog if needed")
-            return
-        self._toast("Could not open file manager")
+
+        def finish(resolved: list[tuple[Item, Path | None]]) -> None:
+            lp = resolved[0][1] if resolved else None
+            if lp is None or not lp.is_file():
+                self._toast("File missing")
+                return
+            path = str(lp.resolve())
+            # Prefer selecting the file; fall back to opening its folder
+            commands = [
+                ["nautilus", "--select", path],
+                ["xdg-open", str(Path(path).parent)],
+            ]
+            for cmd in commands:
+                if not _spawn_detached(cmd):
+                    continue
+                if cmd[0] == "nautilus":
+                    self._toast("Opened in Files · drag into the upload dialog if needed")
+                return
+            self._toast("Could not open file manager")
+
+        self._with_local_media([items[0]], on_ready=finish, label="Caching")
 
     def copy_marked_paths(self, *, as_file_uris: bool = False) -> None:
         items = self._effective_hand_off_items()
         if not items:
             self._toast("Nothing to copy — mark with Space, or select one")
             return
-        if as_file_uris:
-            lines = [
-                "file://" + urllib.parse.quote(str(it.path.resolve()), safe="/:")
-                for it in items
-            ]
-        else:
-            lines = [str(it.path.resolve()) for it in items]
-        text = "\n".join(lines)
-        if not self._clipboard_set_text(text):
-            return
-        kind = "file URIs" if as_file_uris else "paths"
-        if len(items) == 1:
-            self._toast(f"Copied {kind} · {items[0].display_name}")
-        else:
-            self._toast(f"Copied {len(items)} {kind}")
+
+        def finish(resolved: list[tuple[Item, Path | None]]) -> None:
+            paths = [p.resolve() for _it, p in resolved if p is not None]
+            if not paths:
+                self._toast("File missing")
+                return
+            if as_file_uris:
+                lines = [
+                    "file://" + urllib.parse.quote(str(p), safe="/:")
+                    for p in paths
+                ]
+            else:
+                lines = [str(p) for p in paths]
+            text = "\n".join(lines)
+            if not self._clipboard_set_text(text):
+                return
+            kind = "file URIs" if as_file_uris else "paths"
+            if len(paths) == 1:
+                self._toast(f"Copied {kind} · {items[0].display_name}")
+            else:
+                self._toast(f"Copied {len(paths)} {kind}")
+
+        self._with_local_media(items, on_ready=finish, label="Caching")
 
     def set_rating(self, star: int) -> None:
         """star 1–5, or 0 to clear. Applies to marked items, else focused."""
@@ -4702,7 +4820,9 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
             self._toast("Rename one file at a time")
             return
         item = items[0]
-        if item.item_dir is None or not item.path.is_file():
+        if not self.library.has_media(item) or (
+            not self.library.is_remote and item.item_dir is None
+        ):
             self._toast("Cannot rename this item")
             return
 
@@ -4916,6 +5036,9 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         """Center-crop selected videos to 9:16 as new untagged items."""
         if self._picker_blocking:
             return
+        if self.library.is_remote:
+            self._toast("Video crop isn't supported in remote mode yet")
+            return
         items = self._effective_hand_off_items()
         videos = [it for it in items if it.is_video and it.path.is_file()]
         if not videos:
@@ -4963,6 +5086,9 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
     def open_crop_dialog(self) -> None:
         """Open the crop editor for the focused image or audio file."""
         if self._picker_blocking:
+            return
+        if self.library.is_remote:
+            self._toast("Crop isn't supported in remote mode yet")
             return
         items = self._effective_hand_off_items()
         if not items:
@@ -5095,7 +5221,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         elif not (item.is_image or (allow_video and item.is_video)):
             self._toast("Select a still or video")
             return None
-        if not item.path.is_file():
+        if not self.library.has_media(item):
             self._toast("File missing")
             return None
         return item
@@ -5490,7 +5616,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         if not focus.is_image:
             self._toast("This action is for stills")
             return None
-        if not focus.path.is_file():
+        if not self.library.has_media(focus):
             self._toast("File missing")
             return None
         refs = extra_still_ref_ids(focus, self._effective_hand_off_items())
@@ -5619,11 +5745,12 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         if item.thumb is not None:
             paths.append(str(item.thumb))
         paths.append(str(item.path))
+        remote_needle = f":{item.id}@"
         with _thumb_lock:
             drop = [
                 k
                 for k in _thumb_cache.keys()
-                if any(k.startswith(p + "@") or k == p for p in paths)
+                if remote_needle in k or any(k.startswith(p + "@") or k == p for p in paths)
             ]
             for k in drop:
                 _thumb_cache.pop(k)
@@ -5645,7 +5772,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
             self.is_viewer_open()
             and self._viewer_item_id == it.id
             and it.is_image
-            and it.path.is_file()
+            and self.library.has_media(it)
         )
         if viewing:
             self.open_inline_viewer(it)
@@ -6127,7 +6254,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         dialog.present()
 
     def _delete_smart_folder(self, smart_id: str) -> None:
-        from write import WriteError, delete_smart_folder_node, write_session
+        from write import WriteError
 
         sf = self.library.smart_folders_by_id.get(smart_id)
         parent_id = sf.parent_id if sf else None
@@ -6142,9 +6269,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
                 if smart_id in chain:
                     leaving = True
         try:
-            with write_session(self.library.root):
-                delete_smart_folder_node(self.library.root, smart_id)
-            self.library.reload_metadata_trees()
+            self.library.delete_smart_folder(smart_id)
         except WriteError as exc:
             self._toast(str(exc))
             return
@@ -6975,8 +7100,8 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
             for it in items:
                 if self._shutdown.is_set():
                     break
-                src = it.path
-                if not src.is_file():
+                src = self.library.ensure_local_media(it)
+                if src is None or not src.is_file():
                     errors += 1
                     continue
                 dest = stage / src.name
@@ -7018,6 +7143,9 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
 
     def _start_external_change_watch(self) -> None:
         self._ext_refresh_last = time.monotonic()  # load just read everything
+        if getattr(self.library, "is_remote", False):
+            self._mtime_index_monitor = None
+            return
         try:
             gfile = Gio.File.new_for_path(str(self.library.root / "mtime.json"))
             monitor = gfile.monitor_file(Gio.FileMonitorFlags.NONE, None)
@@ -7037,11 +7165,15 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         """1 s poll: flush deferred UI updates; periodic safety-net pass."""
         if self._ext_pending_ids or self._ext_pending_trees:
             self._apply_external_changes()
+        interval = (
+            REMOTE_REFRESH_INTERVAL_S
+            if getattr(self.library, "is_remote", False)
+            else EXTERNAL_REFRESH_INTERVAL_S
+        )
         if (
             not self._ext_refresh_running
             and not self._ext_refresh_source
-            and time.monotonic() - self._ext_refresh_last
-            >= EXTERNAL_REFRESH_INTERVAL_S
+            and time.monotonic() - self._ext_refresh_last >= interval
         ):
             self._request_external_refresh(0)
 
@@ -7230,6 +7362,11 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
     # that one folder instead of rescanning 25k items.
 
     def _start_inbox_watch(self) -> None:
+        if getattr(self.library, "is_remote", False):
+            # Remote libraries receive imports via incremental /v1/changes polling.
+            self._inbox_monitor = None
+            self._inbox_poll_id = GLib.timeout_add(1000, self._poll_inbox_signal)
+            return
         try:
             images = self.library.root / "images"
             if images.is_dir():
@@ -7260,6 +7397,9 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         self._ingest_from_signal()
 
     def _poll_inbox_signal(self) -> bool:
+        if getattr(self.library, "is_remote", False):
+            self._external_refresh_tick()
+            return True
         self._ingest_from_signal()
         self._retry_pending_imports()
         self._scan_images_if_changed()
@@ -7588,6 +7728,10 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         intake so the GUI can stay open without consuming the inbox.
         """
         if self._shutdown.is_set():
+            return
+        if getattr(self.library, "is_remote", False):
+            if manual:
+                self._toast("Inbox import runs on the server host")
             return
         if self._inbox_importing:
             if manual:
@@ -8199,6 +8343,14 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         self._stop_viewer_audio()
         self._toast(message)
 
+    def _viewer_audio_target(self, item: Item | None) -> Path | str | None:
+        if item is None:
+            return None
+        cached = self.library.cached_local_media(item)
+        if cached is not None:
+            return cached
+        return self.library.media_url_for(item)
+
     def _on_viewer_playing(self, stream, *_a) -> None:
         """Keep sidecar audio in lockstep with Gtk.Video's play/pause button."""
         if getattr(self, "_viewer_audio_ignore_playing", False):
@@ -8220,9 +8372,9 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
             seconds = max(0.0, int(stream.get_timestamp()) / 1_000_000.0)
         except Exception:  # noqa: BLE001
             seconds = 0.0
-        item = self._viewer_item()
-        if item is not None and item.path.is_file():
-            self._start_viewer_audio(item.path, seconds)
+        target = self._viewer_audio_target(self._viewer_item())
+        if target is not None:
+            self._start_viewer_audio(target, seconds)
 
     def _stop_inline_video(self) -> None:
         """Pause and detach any in-frame video stream."""
@@ -8307,10 +8459,26 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
             pic = Gtk.Picture()
             pic.set_size_request(36, 36)
             pic.set_content_fit(Gtk.ContentFit.COVER)
-            path = _thumb_path_for(it)
-            pix = _pixbuf_from_path(path, 72, 72) if path else None
-            if pix is not None:
-                pic.set_paintable(Gdk.Texture.new_for_pixbuf(pix))
+            reused = self._reuse_grid_thumb_texture(it, 72)
+            if reused is not None:
+                pic.set_paintable(reused)
+            elif not getattr(self.library, "is_remote", False):
+                path = _thumb_path_for(it)
+                pix = _pixbuf_from_path(path, 72, 72) if path else None
+                if pix is not None:
+                    pic.set_paintable(Gdk.Texture.new_for_pixbuf(pix))
+            else:
+                def _load_set_thumb(item_ref: Item = it, pic_ref: Gtk.Picture = pic) -> None:
+                    lp = self.library.ensure_local_thumb(item_ref)
+                    pb = _pixbuf_from_path(str(lp), 72, 72) if lp is not None else None
+                    if pb is not None:
+                        self._ui_idle(
+                            lambda: pic_ref.set_paintable(Gdk.Texture.new_for_pixbuf(pb)) or False
+                        )
+                try:
+                    _thumb_executor.submit(_load_set_thumb)
+                except RuntimeError:
+                    pass
             host = Gtk.Overlay()
             host.set_size_request(36, 36)
             host.set_hexpand(False)
@@ -8565,7 +8733,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
             items = self._effective_hand_off_items()
             if len(items) == 1:
                 it = items[0]
-        if it is None or not it.is_image or not it.path.is_file():
+        if it is None or not it.is_image or not self.library.has_media(it):
             return None
         return it
 
@@ -8574,7 +8742,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         if not iid:
             return None
         it = self.library.items_by_id.get(iid)
-        if it is None or it.is_deleted or not it.is_image or not it.path.is_file():
+        if it is None or it.is_deleted or not it.is_image or not self.library.has_media(it):
             if slot == "a":
                 self._compare_a_id = None
             else:
@@ -8635,12 +8803,32 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
                 lbl.set_text(empty)
                 return
             lbl.set_text(item.display_name)
-            path = _thumb_path_for(item)
-            pix = _pixbuf_from_path(path, 36, 36) if path else None
-            if pix is None:
-                pic.set_paintable(None)
-            else:
-                pic.set_paintable(Gdk.Texture.new_for_pixbuf(pix))
+            reused = self._reuse_grid_thumb_texture(item, 36)
+            if reused is not None:
+                pic.set_paintable(reused)
+                return
+            if not getattr(self.library, "is_remote", False):
+                path = _thumb_path_for(item)
+                pix = _pixbuf_from_path(path, 36, 36) if path else None
+                if pix is None:
+                    pic.set_paintable(None)
+                else:
+                    pic.set_paintable(Gdk.Texture.new_for_pixbuf(pix))
+                return
+            pic.set_paintable(None)
+
+            def _load_cmp_thumb(item_ref: Item = item, pic_ref: Gtk.Picture = pic) -> None:
+                lp = self.library.ensure_local_thumb(item_ref)
+                pb = _pixbuf_from_path(str(lp), 36, 36) if lp is not None else None
+                if pb is not None:
+                    self._ui_idle(
+                        lambda: pic_ref.set_paintable(Gdk.Texture.new_for_pixbuf(pb)) or False
+                    )
+
+            try:
+                _thumb_executor.submit(_load_cmp_thumb)
+            except RuntimeError:
+                pass
 
         fill(self.insp_cmp_a_pic, self.insp_cmp_a_name, a, "(empty)")
         fill(self.insp_cmp_b_pic, self.insp_cmp_b_name, b, "(empty)")
@@ -8667,52 +8855,58 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         if a.id == b.id:
             self._toast("A and B are the same image")
             return
-        pa = _pixbuf_from_path(str(a.path), 4096, 4096)
-        pb = _pixbuf_from_path(str(b.path), 4096, 4096)
-        if pa is None:
-            self._toast(f"Could not load A · {a.display_name}")
-            return
-        if pb is None:
-            self._toast(f"Could not load B · {b.display_name}")
-            return
 
-        before = self._view_loc()
-        if not self.is_viewer_open():
-            self._saved_grid_scroll = {
-                "value": self._grid_scroll_value(),
-                "loaded": len(self._items),
-                "focus_id": (self.selected_item.id if self.selected_item else a.id),
-            }
-            self._snapshot_viewer_pane()
+        def finish(resolved: list[tuple[Item, Path | None]]) -> None:
+            pa_path = resolved[0][1] if len(resolved) > 0 else None
+            pb_path = resolved[1][1] if len(resolved) > 1 else None
+            pa = _pixbuf_from_path(str(pa_path), 4096, 4096) if pa_path is not None else None
+            pb = _pixbuf_from_path(str(pb_path), 4096, 4096) if pb_path is not None else None
+            if pa is None:
+                self._toast(f"Could not load A · {a.display_name}")
+                return
+            if pb is None:
+                self._toast(f"Could not load B · {b.display_name}")
+                return
 
-        self._stop_inline_video()
-        self._viewer_src_pixbuf = None
-        self._viewer_src_texture = None
-        self._compare_a_pixbuf = pa
-        self._compare_b_pixbuf = pb
-        self._compare_a_texture = Gdk.Texture.new_for_pixbuf(pa)
-        self._compare_b_texture = Gdk.Texture.new_for_pixbuf(pb)
-        self._compare_split = 0.5
-        self._compare_dragging = False
-        self._viewer_item_id = a.id
-        self._viewer_open = True
-        self._viewer_mode = "compare"
-        self._viewer_zoom = 1.0
-        self._viewer_pan_x = 0.0
-        self._viewer_pan_y = 0.0
-        self._viewer_fit = True
-        self._viewer_scale = None
-        self._sync_viewer_toolbar()
-        self._sync_compare_viewer_title()
-        self.viewer_body.set_visible_child_name("image")
-        self.center_stack.set_visible_child_name("viewer")
-        try:
-            self.viewer_picture.set_cursor_from_name("col-resize")
-        except Exception:
-            pass
-        self._invalidate_viewer_canvas()
-        self.viewer_picture.grab_focus()
-        self._record_view_change(before)
+            before = self._view_loc()
+            if not self.is_viewer_open():
+                self._saved_grid_scroll = {
+                    "value": self._grid_scroll_value(),
+                    "loaded": len(self._items),
+                    "focus_id": (self.selected_item.id if self.selected_item else a.id),
+                }
+                self._snapshot_viewer_pane()
+
+            self._stop_inline_video()
+            self._viewer_src_pixbuf = None
+            self._viewer_src_texture = None
+            self._compare_a_pixbuf = pa
+            self._compare_b_pixbuf = pb
+            self._compare_a_texture = Gdk.Texture.new_for_pixbuf(pa)
+            self._compare_b_texture = Gdk.Texture.new_for_pixbuf(pb)
+            self._compare_split = 0.5
+            self._compare_dragging = False
+            self._viewer_item_id = a.id
+            self._viewer_open = True
+            self._viewer_mode = "compare"
+            self._viewer_zoom = 1.0
+            self._viewer_pan_x = 0.0
+            self._viewer_pan_y = 0.0
+            self._viewer_fit = True
+            self._viewer_scale = None
+            self._sync_viewer_toolbar()
+            self._sync_compare_viewer_title()
+            self.viewer_body.set_visible_child_name("image")
+            self.center_stack.set_visible_child_name("viewer")
+            try:
+                self.viewer_picture.set_cursor_from_name("col-resize")
+            except Exception:
+                pass
+            self._invalidate_viewer_canvas()
+            self.viewer_picture.grab_focus()
+            self._record_view_change(before)
+
+        self._with_local_media([a, b], on_ready=finish, label="Loading")
 
     def open_inline_viewer(self, item: Item | None = None) -> None:
         """Show a still or video in the center pane (Eagle-style detail view).
@@ -8740,19 +8934,56 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
             self._snapshot_viewer_pane()
 
         if item.is_video:
+            self._viewer_load_gen += 1
             self._open_inline_video(item)
             self._record_view_change(before)
             return
 
-        path = item.path
-        if not path.is_file():
-            self._toast(f"Missing file: {path}")
+        self._viewer_load_gen += 1
+        load_gen = self._viewer_load_gen
+        local_path = self.library.cached_local_media(item)
+        if local_path is not None:
+            self._show_inline_image(item, local_path, before)
             return
 
+        if not getattr(self.library, "is_remote", False):
+            self._toast(f"Missing file: {item.path}")
+            return
+        if not self.library.has_media(item):
+            self._toast(f"Missing file: {item.display_name}")
+            return
+
+        self._toast(f"Loading {item.display_name}…")
+
+        def work() -> None:
+            lp = self.library.ensure_local_media(item)
+            pb = _pixbuf_from_path(str(lp), 4096, 4096) if lp is not None else None
+
+            def apply() -> bool:
+                if self._shutdown.is_set() or load_gen != self._viewer_load_gen:
+                    return False
+                if lp is None or pb is None:
+                    self._toast(f"Could not load image: {item.display_name}")
+                    return False
+                self._show_inline_image(item, lp, before, predecoded=pb)
+                return False
+
+            self._ui_idle(apply)
+
+        threading.Thread(target=work, name="eagle-viewer-fetch", daemon=True).start()
+
+    def _show_inline_image(
+        self,
+        item: Item,
+        path: Path,
+        before: Any,
+        *,
+        predecoded: GdkPixbuf.Pixbuf | None = None,
+    ) -> None:
         self._stop_inline_video()
 
         # Prefer full image; decode from bytes so an overwrite is not cached
-        pb = _pixbuf_from_path(str(path), 4096, 4096)
+        pb = predecoded if predecoded is not None else _pixbuf_from_path(str(path), 4096, 4096)
         if pb is None:
             self._toast(f"Could not load image: {path}")
             return
@@ -8830,9 +9061,10 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
 
     def _open_inline_video(self, item: Item) -> None:
         """Play a video in the center pane (Gtk.Video)."""
-        path = item.path
-        if not path.is_file():
-            self._toast(f"Missing file: {path}")
+        cached_path = self.library.cached_local_media(item)
+        stream_url = self.library.media_url_for(item) if cached_path is None else None
+        if cached_path is None and stream_url is None:
+            self._toast(f"Missing file: {item.path}")
             return
 
         self._stop_inline_video()
@@ -8840,7 +9072,13 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         self._viewer_src_texture = None
         self._invalidate_viewer_canvas()
         try:
-            media = Gtk.MediaFile.new_for_filename(str(path))
+            if cached_path is not None:
+                media = Gtk.MediaFile.new_for_filename(str(cached_path))
+                audio_target: Path | str = cached_path
+            else:
+                assert stream_url is not None
+                media = Gtk.MediaFile.new_for_file(Gio.File.new_for_uri(stream_url))
+                audio_target = stream_url
             try:
                 media.set_loop(False)
             except Exception:  # noqa: BLE001
@@ -8864,7 +9102,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
             return
         # Gtk.Video/GStreamer often has picture and no sound. Play audio with
         # mpv; mute the widget only while that sidecar is actually running.
-        self._start_viewer_audio(path, 0.0)
+        self._start_viewer_audio(audio_target, 0.0)
 
         self.viewer_title.set_text(item.display_name)
         self._viewer_item_id = item.id
@@ -8902,9 +9140,9 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
             seconds = max(0.0, int(stream.get_timestamp()) / 1_000_000.0)
         except Exception:  # noqa: BLE001
             seconds = 0.0
-        item = self._viewer_item()
-        if item is not None and item.path.is_file():
-            self._start_viewer_audio(item.path, seconds)
+        target = self._viewer_audio_target(self._viewer_item())
+        if target is not None:
+            self._start_viewer_audio(target, seconds)
 
     def _viewer_item(self) -> Item | None:
         item = None
@@ -8930,6 +9168,10 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         return max(0.0, ts_us / 1_000_000.0)
 
     def _load_viewer_marks(self, item: Item) -> None:
+        if getattr(item, "is_remote", False):
+            self._viewer_in = None
+            self._viewer_out = None
+            return
         from video_trim import load_marks
 
         marks = load_marks(item)
@@ -8937,6 +9179,9 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         self._viewer_out = marks.get("out")
 
     def _sync_viewer_mark_hint(self) -> None:
+        if getattr(self.library, "is_remote", False):
+            self.viewer_hint.set_text("Space play/pause · Esc close")
+            return
         from audio_crop import format_time
 
         bits = ["Space play/pause · i in · o out · x cut · p frame"]
@@ -8947,6 +9192,9 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         self.viewer_hint.set_text("  ·  ".join(bits))
 
     def _mark_viewer(self, which: str) -> None:
+        if getattr(self.library, "is_remote", False):
+            self._toast("Video marks aren't supported in remote mode yet")
+            return
         from video_trim import save_marks
         from write import WriteError
 
@@ -8988,6 +9236,9 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         from write import WriteError
 
         if self._shutdown.is_set():
+            return
+        if getattr(self.library, "is_remote", False):
+            self._toast("Video trim isn't supported in remote mode yet")
             return
         if self._trim_exporting:
             return
@@ -9051,6 +9302,9 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         from write import WriteError
 
         if self._shutdown.is_set():
+            return
+        if getattr(self.library, "is_remote", False):
+            self._toast("Save frame isn't supported in remote mode yet")
             return
         if self._frame_saving:
             return
@@ -9180,20 +9434,22 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         if hasattr(self, "viewer_zoom_in_btn"):
             self.viewer_zoom_in_btn.set_visible(not video and not compare)
             self.viewer_zoom_out_btn.set_visible(not video and not compare)
+        is_remote = bool(getattr(self.library, "is_remote", False))
         if hasattr(self, "viewer_save_frame_btn"):
-            self.viewer_save_frame_btn.set_visible(video)
+            self.viewer_save_frame_btn.set_visible(video and not is_remote)
         if hasattr(self, "viewer_trim_btn"):
-            self.viewer_trim_btn.set_visible(video)
+            self.viewer_trim_btn.set_visible(video and not is_remote)
         if hasattr(self, "crop_916_btn"):
-            self.crop_916_btn.set_visible(video)
+            self.crop_916_btn.set_visible(video and not is_remote)
         if hasattr(self, "crop_btn"):
             item = self.selected_item
             can_crop = bool(
-                not video
+                not is_remote
+                and not video
                 and not compare
                 and item is not None
                 and (item.is_image or item.is_audio)
-                and item.path.is_file()
+                and self.library.has_media(item)
             )
             self.crop_btn.set_visible(not video and not compare)
             self.crop_btn.set_sensitive(can_crop)
@@ -9204,7 +9460,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
                 not compare
                 and item is not None
                 and (item.is_image or item.is_video)
-                and item.path.is_file()
+                and self.library.has_media(item)
             )
             self.upscale_btn.set_visible(not compare)
             self.upscale_btn.set_sensitive(can_upscale)
@@ -9515,18 +9771,23 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         self._viewer_zoom_by(VIEWER_ZOOM_STEP if larger else 1.0 / VIEWER_ZOOM_STEP)
 
     def _open_external_media(self, item: Item) -> None:
-        path = str(item.path)
         if item.is_video or item.is_audio:
-            players = [
+            cached = self.library.cached_local_media(item)
+            target = str(cached) if cached is not None else self.library.media_url_for(item)
+            if not target:
+                self._toast("File missing")
+                return
+            players: list[list[str]] = [
                 [
                     "mpv",
                     "--force-window=yes",
                     "--keep-open=yes",
                     "--osc=yes",
-                    path,
+                    target,
                 ],
-                ["xdg-open", path],
             ]
+            if cached is not None:
+                players.append(["xdg-open", target])
             for cmd in players:
                 if not _spawn_detached(cmd):
                     continue
@@ -9538,11 +9799,19 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
                 return
             self._toast("Could not open media (install mpv?)")
             return
-        # Fallback for non-image stills we couldn't show inline
-        for cmd in (["xdg-open", path], ["imv", path]):
-            if _spawn_detached(cmd):
+
+        def finish(resolved: list[tuple[Item, Path | None]]) -> None:
+            lp = resolved[0][1] if resolved else None
+            if lp is None or not lp.is_file():
+                self._toast("File missing")
                 return
-        self._toast("Could not open file")
+            path = str(lp)
+            for cmd in (["xdg-open", path], ["imv", path]):
+                if _spawn_detached(cmd):
+                    return
+            self._toast("Could not open file")
+
+        self._with_local_media([item], on_ready=finish, label="Downloading")
 
     def open_selected(self) -> None:
         item = self.selected_item
@@ -10357,10 +10626,13 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
 
 
 class EagleBrowseApp(Adw.Application):
-    def __init__(self, library_path: Path):
+    def __init__(self, library_spec: Path | str):
         super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.FLAGS_NONE)
-        self.library_path = library_path
-        self.library = EagleLibrary(library_path)
+        self.library_spec = library_spec
+        self.library_path = (
+            Path(library_spec) if not is_remote_library_spec(library_spec) else Path(str(library_spec))
+        )
+        self.library = open_library(library_spec)
         self.connect("activate", self._on_activate)
         self.connect("shutdown", self._on_shutdown)
 
@@ -10393,8 +10665,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "library",
         nargs="?",
-        default=os.environ.get("EAGLE_LIBRARY", str(DEFAULT_LIBRARY)),
-        help=f"Path to .library directory (default: {DEFAULT_LIBRARY})",
+        default=os.environ.get("EAGLE_LIBRARY") or str(DEFAULT_LIBRARY_SPEC),
+        help=f"Path to .library directory or remote http(s):// server URL (default: {DEFAULT_LIBRARY_SPEC})",
     )
     args = parser.parse_args(argv)
 
@@ -10403,7 +10675,12 @@ def main(argv: list[str] | None = None) -> int:
     from theme import apply_omarchy_theme  # noqa: PLC0415
 
     apply_omarchy_theme()
-    app = EagleBrowseApp(Path(args.library).expanduser())
+    target: str | Path = (
+        args.library.strip()
+        if is_remote_library_spec(args.library)
+        else Path(args.library).expanduser()
+    )
+    app = EagleBrowseApp(target)
     return app.run(None)
 
 

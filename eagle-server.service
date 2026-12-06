@@ -1,0 +1,14 @@
+[Unit]
+Description=Eagle Browse remote library HTTP server
+After=network-online.target tailscaled.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/eagle-server --bind-tailscale --quiet
+Restart=on-failure
+RestartSec=5
+EnvironmentFile=-%h/.config/eagle-browse/environment
+
+[Install]
+WantedBy=default.target

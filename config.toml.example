@@ -2,10 +2,17 @@
 # or to ~/.config/eagle-browse/config.toml for a per-machine overlay.
 #
 # Relative paths are resolved from this file's directory.
-# Env overrides: EAGLE_INBOX, EAGLE_LIBRARY, EAGLE_BROWSE_CONFIG
+# Env overrides: EAGLE_INBOX, EAGLE_LIBRARY, EAGLE_BROWSE_CONFIG,
+#                EAGLE_REMOTE_TOKEN, EAGLE_REMOTE_CACHE_DIR, EAGLE_REMOTE_CACHE_MB
 
 inbox = "intake"
 library = "Eunbi.library"
+
+# Remote library mode (e.g. connect a secondary machine over Tailscale without
+# syncing the full library via Dropbox):
+# library = "http://ginger:41596"
+# remote_token = ""
+# remote_cache_mb = 2048
 
 # Recursively import media in intake subfolders into Eagle categories.
 # The first directory supplies the category: video/dance/clip.mp4 -> video.

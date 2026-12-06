@@ -25,7 +25,14 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from library import DEFAULT_LIBRARY, EagleLibrary, Item, SmartFolder
+from library import (
+    DEFAULT_LIBRARY,
+    DEFAULT_LIBRARY_SPEC,
+    EagleLibrary,
+    Item,
+    SmartFolder,
+    open_library,
+)
 from write import (
     WriteError,
     _count_smart_subtree,
@@ -46,7 +53,7 @@ def _item_to_dict(it: Item, *, library: EagleLibrary | None = None) -> dict[str,
         for fid in it.folders:
             folder_names.append(library.folder_paths.get(fid, fid))
     marks: dict[str, float] = {}
-    if it.is_video:
+    if it.is_video and not it.is_remote:
         from video_trim import load_marks
 
         marks = load_marks(it)
@@ -95,7 +102,7 @@ class EagleAPI:
     """High-level query + mutate interface for agents."""
 
     def __init__(self, library: Path | str | None = None, *, auto_load: bool = True):
-        self.library = EagleLibrary(library or os.environ.get("EAGLE_LIBRARY", DEFAULT_LIBRARY))
+        self.library = open_library(library)
         if auto_load:
             self.library.load()
 
@@ -106,7 +113,7 @@ class EagleAPI:
             "items": len(self.library.items),
             "folders": len(self.library.folders_by_id),
             "smart_folders": len(self.library.smart_folders_by_id),
-            "library": str(self.library.root),
+            "library": self.library.display_location(),
         }
 
     # ── Resolve helpers ───────────────────────────────────────────────
@@ -492,6 +499,11 @@ class EagleAPI:
         Returns JSON-shaped dict with ``ok``, ``mode``, ``rect``, and ``item``
         (the overwritten or newly created item).
         """
+        if self.library.is_remote:
+            return {
+                "ok": False,
+                "error": "Crop is not supported in remote library mode yet (Phase 2)",
+            }
         from crop import (
             apply_crop_to_item,
             resolve_crop_rect,
@@ -572,6 +584,11 @@ class EagleAPI:
         clear: bool = False,
     ) -> dict[str, Any]:
         """Set or clear video in/out marks on the item sidecar."""
+        if self.library.is_remote:
+            return {
+                "ok": False,
+                "error": "Video marks are not supported in remote library mode yet (Phase 2)",
+            }
         from video_trim import clear_marks, load_marks, save_marks
 
         iid = (item_id or "").strip()
@@ -618,6 +635,11 @@ class EagleAPI:
         end: float | None = None,
     ) -> dict[str, Any]:
         """Cut [start, end] to a new H.264 item. Omitted times use sidecar marks."""
+        if self.library.is_remote:
+            return {
+                "ok": False,
+                "error": "Video trim is not supported in remote library mode yet (Phase 2)",
+            }
         from video_trim import load_marks, save_marks, save_video_trim_as_new_item
 
         iid = (item_id or "").strip()
@@ -750,26 +772,23 @@ class EagleAPI:
             conditions = built["conditions"]
 
         try:
-            with write_session(self.library.root):
-                node = create_smart_folder_node(
-                    self.library.root,
-                    name=name,
-                    conditions=conditions,
-                    parent_id=parent_id,
-                    description=description,
-                )
+            sf = self.library.create_smart_folder(
+                name,
+                conditions=conditions,
+                parent_id=parent_id,
+                description=description,
+            )
         except WriteError as exc:
             return {"ok": False, "error": str(exc)}
 
-        self.library.reload_metadata_trees()
         return {
             "ok": True,
             "smart_folder": {
-                "id": node["id"],
-                "name": node["name"],
-                "path": self.library.smart_folder_paths.get(node["id"], node["name"]),
-                "parent_id": parent_id,
-                "conditions": node["conditions"],
+                "id": sf.id,
+                "name": sf.name,
+                "path": self.library.smart_folder_paths.get(sf.id, sf.name),
+                "parent_id": sf.parent_id,
+                "conditions": sf.conditions,
             },
         }
 
@@ -914,29 +933,24 @@ class EagleAPI:
             return {"ok": False, "error": "Nothing to update"}
 
         try:
-            with write_session(self.library.root):
-                node = update_smart_folder_node(
-                    self.library.root,
-                    sid,
-                    name=name,
-                    conditions=new_conditions,
-                    parent_id=parent_id,
-                    description=description,
-                )
+            sf = self.library.update_smart_folder(
+                sid,
+                name=name,
+                conditions=new_conditions,
+                parent_id=parent_id,
+                description=description,
+            )
         except WriteError as exc:
             return {"ok": False, "error": str(exc)}
 
-        self.library.reload_metadata_trees()
         return {
             "ok": True,
             "smart_folder": {
-                "id": node["id"],
-                "name": node["name"],
-                "path": self.library.smart_folder_paths.get(node["id"], node["name"]),
-                "parent_id": self.library.smart_folders_by_id[node["id"]].parent_id
-                if node["id"] in self.library.smart_folders_by_id
-                else None,
-                "conditions": node.get("conditions") or [],
+                "id": sf.id,
+                "name": sf.name,
+                "path": self.library.smart_folder_paths.get(sf.id, sf.name),
+                "parent_id": sf.parent_id,
+                "conditions": sf.conditions,
             },
         }
 
@@ -954,19 +968,17 @@ class EagleAPI:
                 "error": f"Smart folder has {child_count} child folder(s); pass force=True to delete the subtree",
                 "child_count": child_count,
             }
+        deleted_name = sf.name if sf else sid
+        parent_id = sf.parent_id if sf else None
         try:
-            with write_session(self.library.root):
-                removed = delete_smart_folder_node(self.library.root, sid)
+            removed_n = self.library.delete_smart_folder(sid)
         except WriteError as exc:
             return {"ok": False, "error": str(exc)}
 
-        removed_n = _count_smart_subtree(removed) if isinstance(removed, dict) else 1
-        parent_id = sf.parent_id if sf else None
-        self.library.reload_metadata_trees()
         return {
             "ok": True,
             "deleted_id": sid,
-            "deleted_name": removed.get("name") if isinstance(removed, dict) else sid,
+            "deleted_name": deleted_name,
             "deleted_count": removed_n,
             "parent_id": parent_id,
         }
@@ -1002,23 +1014,20 @@ class EagleAPI:
                 return {"ok": False, "error": f"Unknown target smart folder: {after}"}
             place = "after"
         try:
-            with write_session(self.library.root):
-                node = move_smart_folder_node(
-                    self.library.root,
-                    sid,
-                    target_id=target_id,
-                    place=place,
-                )
+            self.library.move_smart_folder(
+                sid,
+                target_id=target_id,
+                place=place,
+            )
         except WriteError as exc:
             return {"ok": False, "error": str(exc)}
-        self.library.reload_metadata_trees()
         moved = self.library.smart_folders_by_id.get(sid)
         return {
             "ok": True,
             "smart_folder": {
                 "id": sid,
-                "name": node.get("name"),
-                "path": self.library.smart_folder_paths.get(sid, node.get("name")),
+                "name": moved.name if moved else sid,
+                "path": self.library.smart_folder_paths.get(sid, moved.name if moved else sid),
                 "parent_id": moved.parent_id if moved else None,
             },
         }
@@ -1047,8 +1056,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p.add_argument(
         "--library",
-        default=os.environ.get("EAGLE_LIBRARY", str(DEFAULT_LIBRARY)),
-        help="Path to .library directory",
+        default=os.environ.get("EAGLE_LIBRARY") or str(DEFAULT_LIBRARY_SPEC),
+        help="Path to .library directory or remote http(s):// server URL",
     )
     p.add_argument("--compact", action="store_true", help="Compact JSON")
     # Shared flags also on subcommands so `search --compact` works
@@ -1056,7 +1065,7 @@ def build_parser() -> argparse.ArgumentParser:
     shared.add_argument("--compact", action="store_true", help=argparse.SUPPRESS)
     shared.add_argument(
         "--library",
-        default=os.environ.get("EAGLE_LIBRARY", str(DEFAULT_LIBRARY)),
+        default=os.environ.get("EAGLE_LIBRARY") or str(DEFAULT_LIBRARY_SPEC),
         help=argparse.SUPPRESS,
     )
     sub = p.add_subparsers(dest="cmd", required=True)

@@ -11,7 +11,7 @@ done
 DIR="$(cd "$(dirname "$SOURCE")" && pwd)"
 ROOT="$DIR"
 LAUNCHER="$ROOT/$(basename "$SOURCE")"
-export EAGLE_LIBRARY="${EAGLE_LIBRARY:-$HOME/Dropbox/ISAAC/GENNIE/Eunbi.library}"
+# Library path or remote URL comes from EAGLE_LIBRARY or config.toml (fallback: ~/Dropbox/ISAAC/GENNIE/Eunbi.library).
 
 # shellcheck source=self_update.sh
 source "$ROOT/self_update.sh"
