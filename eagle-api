@@ -8,6 +8,6 @@ while [[ -L "$SOURCE" ]]; do
   [[ "$SOURCE" != /* ]] && SOURCE="$DIR/$SOURCE"
 done
 DIR="$(cd "$(dirname "$SOURCE")" && pwd)"
-export EAGLE_LIBRARY="${EAGLE_LIBRARY:-$HOME/Dropbox/ISAAC/GENNIE/Eunbi.library}"
+# Library path or remote URL comes from EAGLE_LIBRARY or config.toml.
 cd "$DIR"
 exec python3 "$DIR/cli.py" "$@"
