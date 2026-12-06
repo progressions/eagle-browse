@@ -493,6 +493,23 @@ class RemoteLibraryRoundTripTest(unittest.TestCase):
                 self.assertEqual(ed.status, STATUS_OK)
                 self.assertEqual(bu.status, STATUS_OK)
 
+                # CLI accepts --library both before and after the subcommand
+                import io
+                from contextlib import redirect_stdout
+                import cli
+
+                for argv in (
+                    ["--library", srv.url, "search", "--limit", "1", "--json"],
+                    ["search", "--library", srv.url, "--limit", "1", "--json"],
+                ):
+                    buf = io.StringIO()
+                    with redirect_stdout(buf):
+                        rc = cli.main(argv)
+                    self.assertEqual(rc, 0)
+                    parsed = json.loads(buf.getvalue())
+                    self.assertTrue(parsed["ok"])
+                    self.assertEqual(parsed["count"], 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -336,7 +336,7 @@ environment:
     shared.add_argument("--compact", action="store_true", help=argparse.SUPPRESS)
     shared.add_argument(
         "--library",
-        default=os.environ.get("EAGLE_LIBRARY") or str(DEFAULT_LIBRARY_SPEC),
+        default=argparse.SUPPRESS,
         help=argparse.SUPPRESS,
     )
 
