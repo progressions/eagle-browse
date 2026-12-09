@@ -7,6 +7,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- Edit (`u` then `e`) can queue an Ideogram 4.6 edit of the focused still, alone or alongside other engines.
+
 ## [0.1.26] — 2026-12-06
 
 ### Added

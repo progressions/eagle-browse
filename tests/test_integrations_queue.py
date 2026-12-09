@@ -53,12 +53,12 @@ class IntegrationsQueueTest(unittest.TestCase):
         self.assertEqual(DEFAULT_WARDROBE_ENGINE, "qwen")
 
     def test_normalize_edit_engines(self) -> None:
-        # Edit sends UI labels (qwen|flux|krea); PF may map flux→klein.
         self.assertEqual(normalize_edit_engine("qwen"), "qwen")
         self.assertEqual(normalize_edit_engine("Flux"), "flux")
         self.assertEqual(normalize_edit_engine("klein"), "flux")
         self.assertEqual(normalize_edit_engine("krea"), "krea")
         self.assertEqual(normalize_edit_engine("krea2"), "krea")
+        self.assertEqual(normalize_edit_engine("Ideogram"), "ideogram")
         self.assertIsNone(normalize_edit_engine("nope"))
         self.assertEqual(DEFAULT_EDIT_ENGINE, "qwen")
 
@@ -207,27 +207,19 @@ class PostEditTest(unittest.TestCase):
         self.assertEqual(refs, extras[:EDIT_REF_LIMIT])
         self.assertEqual(captured["payload"]["engine"], "qwen")
 
-    def test_flux_and_krea_ignore_qwen_refs(self) -> None:
-        payloads: list[dict] = []
-
-        def fake_post_json(path: str, payload: dict):
-            payloads.append(payload)
-            return IntegrationResult(STATUS_OK, "Queued on Eric")
-
+    def test_single_image_engines_post_only_the_focused_still(self) -> None:
         item = SimpleNamespace(id="eagle-1", is_image=True, path=Path("/x.png"))
-        with mock.patch("integrations_queue._file_missing", return_value=False):
-            with mock.patch("integrations_queue._post_json", side_effect=fake_post_json):
-                flux = post_edit(
-                    item, prompt="edit", engine="flux", ref_image_eagle_ids=["ref-1"]
+        for engine, label in (("flux", "Flux"), ("krea", "Krea"), ("ideogram", "Ideogram 4.6")):
+            with self.subTest(engine=engine), mock.patch(
+                "integrations_queue._file_missing", return_value=False
+            ), mock.patch(
+                "integrations_queue._post_json", return_value=IntegrationResult(STATUS_OK, "Queued")
+            ) as post:
+                result = post_edit(item, prompt="edit", engine=engine, ref_image_eagle_ids=["ref-1"])
+                post.assert_called_once_with(
+                    EDIT_PATH, {"eagle_id": "eagle-1", "prompt": "edit", "engine": engine}
                 )
-                krea = post_edit(
-                    item, prompt="edit", engine="krea", ref_image_eagle_ids=["ref-1"]
-                )
-
-        self.assertEqual([p["engine"] for p in payloads], ["flux", "krea"])
-        self.assertTrue(all("ref_image_eagle_ids" not in p for p in payloads))
-        self.assertEqual(flux.toast, "Queued edit (Flux) on Eric")
-        self.assertEqual(krea.toast, "Queued edit (Krea) on Eric")
+                self.assertEqual(result.toast, f"Queued edit ({label}) on Eric")
 
 
 class ExtraStillRefIdsTest(unittest.TestCase):

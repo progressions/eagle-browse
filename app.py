@@ -73,6 +73,7 @@ from sounds import mark_gui_running, mark_gui_stopped, play_sound  # noqa: E402
 from integrations_queue import (  # noqa: E402
     DEFAULT_BUST_ENGINE,
     DEFAULT_EDIT_ENGINE,
+    EDIT_ENGINE_LABELS,
     DEFAULT_WARDROBE_ENGINE,
     IntegrationResult,
     NO_PROMPT_LINKED_TOAST,
@@ -5535,9 +5536,8 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         box.append(scroll)
 
         choices = engine_choices or [
-            ("qwen", "Qwen (default)"),
-            ("flux", "Flux"),
-            ("krea", "Krea"),
+            (key, f"{label} (default)" if key == default_engine else label)
+            for key, label in EDIT_ENGINE_LABELS.items()
         ]
         engines, buttons = self._engine_toggle_row(
             choices, default_key=default_engine, multi=multi_engine
