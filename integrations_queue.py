@@ -34,8 +34,14 @@ NO_PROMPT_LINKED_TOAST = "No PromptForge prompt linked"
 
 BUST_ENGINES = ("qwen", "krea2", "klein")
 WARDROBE_ENGINES = ("qwen", "krea2", "klein")
-# Edit API expects UI labels (PF may map flux→klein server-side).
-EDIT_ENGINES = ("qwen", "flux", "krea")
+# PromptForge API engine keys and their display names, in dialog order.
+EDIT_ENGINE_LABELS = {
+    "qwen": "Qwen",
+    "flux": "Flux",
+    "krea": "Krea",
+    "ideogram": "Ideogram 4.6",
+}
+EDIT_ENGINES = tuple(EDIT_ENGINE_LABELS)
 DEFAULT_BUST_ENGINE = "qwen"
 DEFAULT_WARDROBE_ENGINE = "qwen"
 DEFAULT_EDIT_ENGINE = "qwen"
@@ -177,17 +183,11 @@ def normalize_wardrobe_engine(raw: str | None) -> str | None:
 
 
 def normalize_edit_engine(raw: str | None) -> str | None:
-    """Map edit engine to API labels: qwen | flux | krea."""
+    """Normalize an Edit engine key or its legacy PromptForge alias."""
     key = (raw or "").strip().lower()
-    aliases = {
-        "qwen": "qwen",
-        "flux": "flux",
-        "klein": "flux",
-        "flux-klein": "flux",
-        "krea": "krea",
-        "krea2": "krea",
-    }
-    return aliases.get(key)
+    if key in EDIT_ENGINE_LABELS:
+        return key
+    return {"klein": "flux", "flux-klein": "flux", "krea2": "krea"}.get(key)
 
 
 def sanitize_ref_image_eagle_ids(
@@ -404,10 +404,8 @@ def post_edit(
 ) -> IntegrationResult:
     """POST /api/v1/edit for the focused still (PromptForge edit queue, #503/#510/#577).
 
-    *engine* stays ``qwen`` / ``flux`` / ``krea`` — PromptForge maps ``qwen``
-    to Qwen Image 2.1. Only Qwen receives extra selected stills in
-    ``ref_image_eagle_ids`` (``<image2>``…). Flux and Krea remain single-image
-    edits. Omit the key when there are no Qwen refs.
+    The focused still is the source image for every engine. Qwen also accepts
+    extra selected stills in ``ref_image_eagle_ids`` (``<image2>`` onward).
     """
     if not getattr(item, "is_image", False):
         return IntegrationResult(STATUS_UNSUPPORTED, f"{toast_kind.capitalize()} is for stills")
@@ -439,7 +437,7 @@ def post_edit(
         payload["height"] = max(1, int(height))
     result = _post_json(EDIT_PATH, payload)
     if result.status == STATUS_OK:
-        label = {"qwen": "Qwen", "flux": "Flux", "krea": "Krea"}.get(eng, eng)
+        label = EDIT_ENGINE_LABELS[eng]
         kind = (toast_kind or "edit").strip() or "edit"
         extra = ""
         if refs:

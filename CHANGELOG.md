@@ -7,6 +7,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.1.27] — 2026-12-09
+
+### Added
+
+- Edit (`u` then `e`) can queue an Ideogram 4.6 edit of the focused still, alone or alongside other engines.
+
 ## [0.1.26] — 2026-12-06
 
 ### Added
@@ -225,7 +231,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 - Initial packaged release of the keyboard-first GTK Eagle.cool browser and inbox watcher.
 
-[Unreleased]: https://github.com/progressions/eagle-browse/compare/v0.1.15...HEAD
+[Unreleased]: https://github.com/progressions/eagle-browse/compare/v0.1.27...HEAD
+[0.1.27]: https://github.com/progressions/eagle-browse/compare/v0.1.26...v0.1.27
 [0.1.15]: https://github.com/progressions/eagle-browse/compare/v0.1.14...v0.1.15
 [0.1.14]: https://github.com/progressions/eagle-browse/compare/v0.1.13...v0.1.14
 [0.1.13]: https://github.com/progressions/eagle-browse/compare/v0.1.12...v0.1.13
