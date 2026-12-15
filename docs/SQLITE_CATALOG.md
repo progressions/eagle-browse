@@ -21,8 +21,8 @@ PYTHONPATH=. python scripts/benchmark_catalog.py /path/to/Eagle.library
 ```
 
 The benchmark reads a local library five times. It compares a full scan,
-initial index creation and three warm loads. It hashes the item fields and
-ordered smart folder results after each timed load. Changes to the library
+initial index creation and three warm loads. It hashes the item fields, media
+availability and ordered smart folder results after each timed load. Changes to the library
 during measurement can trigger a mismatch. Times exclude the window,
 thumbnail decoding, and the comparison itself.
 
@@ -41,11 +41,15 @@ ordinary scanner. Unset the variable to return to normal startup.
 2. Each load reads the folder and smart-folder definitions and enumerates the
    current `images/*.info` directories. Directory names are primary keys.
    The table also indexes Eagle IDs and import timestamps. Each record holds
-   normalized metadata and relative media and thumbnail filenames.
+   normalized metadata and relative media and thumbnail filenames. The v2
+   database adds a SHA-256 checksum over each row to detect accidental changes.
+   Older indexes are ignored and can be removed when clients are closed.
 3. A hit requires matching stamps for both the directory and its metadata
-   file. Each stamp includes inode, mtime, ctime and size. This handles atomic
-   replacements and file renames even when a writer preserves mtime. A miss
-   takes the normal disk path. Partial arrivals remain eligible for retry.
+   file. Each stamp includes inode, mtime, ctime and size. The loader verifies
+   the checksum, checks the item ID against the directory, and confirms the
+   original and any recorded thumbnail still resolve to files. A miss triggers
+   a fresh scan of that directory. An ID conflict in the sidecar itself leaves
+   the directory pending until the conflict clears.
 4. Successful scans reconcile changed and removed rows in one transaction.
    A competing commit causes the older scan to skip persistence. An unchanged
    load performs no row writes. A busy or broken database falls back to
@@ -53,8 +57,21 @@ ordinary scanner. Unset the variable to return to normal startup.
    to force a rebuild if corruption persists.
 5. Edits and external changes still update the live model through the existing
    write and refresh logic. SQLite catches up at the next load. Lookup order,
-   rule matching and text search use the in-memory model. This version still
-   checks each item's stamps and requires a locally resolvable original.
+   rule matching and text search use the in-memory model.
+
+## Missing originals
+
+Both startup modes keep an item visible when its preview arrives first.
+The inspector shows **Original unavailable**. The API reports `has_media`
+as false and retains the expected original path in `path`. Remote clients
+can fetch the preview. The media endpoint returns HTTP 404 while the
+original is absent.
+
+If the expected filename is absent, the scanner accepts one unambiguous
+non-preview file with the same extension and matching size when recorded.
+Directories with only previews or unresolved links are retried during
+refresh and excluded from SQLite reuse. Directories missing both files
+remain pending. These checks do not download, delete or move any media.
 
 ## Next milestones
 

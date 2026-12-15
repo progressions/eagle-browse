@@ -11,6 +11,11 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 - Opt-in local SQLite startup index and read-only comparison benchmark. See [SQLite catalog](docs/SQLITE_CATALOG.md).
 
+### Fixed
+
+- Validate cached IDs, record checksums and media paths before reusing SQLite rows.
+- Keep preview-only items browsable, mark unavailable originals and prevent thumbnail substitution in local and remote libraries.
+
 ## [0.1.28] — 2026-12-14
 
 ### Changed

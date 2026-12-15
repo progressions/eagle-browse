@@ -124,6 +124,10 @@ class Item:
     remote_path: str | None = None
     remote_has_thumb: bool = False
     remote_has_media: bool = False
+    # A preview can arrive before its original. Keep the expected path for
+    # callers, and retry resolution even if metadata.json stays unchanged.
+    preview_only: bool = False
+    dangling_media_link: bool = False
 
     @property
     def display_name(self) -> str:
@@ -235,34 +239,68 @@ def _parse_smart_folders(
     return roots, by_id
 
 
-def _resolve_media_paths(item_dir: Path, name: str, ext: str) -> tuple[Path | None, Path | None]:
-    """Resolve both files with one directory read, retaining Eagle name priority."""
+def _filename(name: str) -> bool:
+    return isinstance(name, str) and name not in ("", ".", "..") and "/" not in name and "\0" not in name
+
+
+def _is_thumbnail(filename: str) -> bool:
+    stem, _, ext = filename.rpartition(".")
+    return stem.lower().endswith("_thumbnail") and ext.lower() in IMAGE_EXTS
+
+
+def _original_names(name: str, ext: str) -> tuple[str, ...]:
+    if not ext:
+        return (name,)
+    return (f"{name}.{ext}", f"{name}.{ext.lower()}", f"{name}.{ext.upper()}")
+
+
+def _resolve_media_paths(
+    item_dir: Path, name: str, ext: str, size: int,
+) -> tuple[Path | None, Path | None, bool]:
+    """Return original, preview and whether a link needs to be retried."""
+    files = {}
+    dangling = False
     try:
         with os.scandir(item_dir) as entries:
-            files = dict.fromkeys(e.name for e in entries if e.is_file())
+            for entry in entries:
+                if entry.is_file():
+                    files[entry.name] = entry
+                elif entry.is_symlink():
+                    dangling = True
     except OSError:
-        return None, None
+        return None, None, False
 
-    originals = (f"{name}.{suffix}" for suffix in (ext, ext.lower(), ext.upper()))
-    thumbs = (f"{name}_thumbnail.{suffix}" for suffix in ("png", "jpg", "webp"))
+    originals = _original_names(name, ext)
+    thumbs = (f"{name}_thumbnail.{suffix}" for suffix in ("png", "jpg", "webp", "jpeg"))
     original = next((f for f in originals if f in files), None)
     thumb = next((f for f in thumbs if f in files), None)
-    if original is None or thumb is None:
-        for filename in files:
-            lower = filename.lower()
-            if thumb is None and "_thumbnail." in lower:
-                thumb = filename
-            elif original is None and not lower.endswith(".json"):
-                if (ext and lower.endswith(f".{ext.lower()}")) or "_thumbnail." not in lower:
-                    original = filename
+    if thumb is None:
+        thumb = next((f for f in files if _is_thumbnail(f)), None)
+    if original is None and ext:
+        # An Eagle rename can leave a different basename on disk. Require
+        # one unambiguous candidate and check the recorded size when known.
+        suffix = "." + ext.lower()
+        candidates = [
+            f for f in files
+            if not f.startswith(".") and f.lower() != "metadata.json"
+            and f.lower().endswith(suffix) and not _is_thumbnail(f)
+        ]
+        if len(candidates) == 1:
+            candidate = candidates[0]
+            try:
+                if not size or files[candidate].stat().st_size == size:
+                    original = candidate
+            except OSError:
+                pass
     return (
         item_dir / original if original else None,
         item_dir / thumb if thumb else None,
+        dangling,
     )
 
 
 def _item_from_dir(item_dir: Path) -> Item | None:
-    """Parse one images/<id>.info folder. None if metadata or media is missing."""
+    """Parse one images/<id>.info folder. Retry incomplete arrivals."""
     if not item_dir.name.endswith(".info"):
         return None
     # Stamp before reading: if the file changes after this, the next
@@ -271,14 +309,22 @@ def _item_from_dir(item_dir: Path) -> Item | None:
     raw = _load_json(item_dir / "metadata.json")
     if not isinstance(raw, dict):
         return None
+    if raw.get("id") and raw["id"] != item_dir.name.removesuffix(".info"):
+        return None  # Never route edits for one ID to another item's sidecar.
 
     name = raw.get("name") or item_dir.name
     ext = (raw.get("ext") or "").lstrip(".")
-    original, thumb = _resolve_media_paths(item_dir, name, ext)
-    if original is None:
+    expected = f"{name}.{ext}" if ext else name
+    if not _filename(expected) or expected.lower() == "metadata.json" or _is_thumbnail(expected):
+        return None
+    original, thumb, dangling = _resolve_media_paths(item_dir, name, ext, int(raw.get("size") or 0))
+    if original is None and thumb is None:
         return None
 
-    return _item_from_metadata(item_dir, raw, stamp, original, thumb)
+    item = _item_from_metadata(item_dir, raw, stamp, original or item_dir / expected, thumb)
+    item.preview_only = original is None
+    item.dangling_media_link = dangling
+    return item
 
 
 def _item_from_metadata(
@@ -995,7 +1041,7 @@ class EagleLibrary:
             result.checked += 1
             if old_stamp is not None and old_stamp == (
                 st.st_ino, st.st_mtime_ns, st.st_ctime_ns, st.st_size
-            ):
+            ) and not (it.preview_only or it.dangling_media_link):
                 continue
             stale.append((it, item_dir, old_stamp))
 

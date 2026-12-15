@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import threading
 import time
 import urllib.error
@@ -137,7 +138,9 @@ class RemoteMediaCache:
     def find_cached_media(self, item: Item) -> Path | None:
         target = self.media_target_path(item)
         try:
-            if target.is_file():
+            # Older servers could supply a preview at the media URL.
+            info = target.stat()
+            if stat.S_ISREG(info.st_mode) and (not item.size or info.st_size == item.size):
                 self._touch(target)
                 return target
         except OSError:
@@ -556,6 +559,8 @@ class RemoteEagleLibrary(EagleLibrary):
         return f"remote:{self.server_label}:{item.id}@{size}@{int(item.modification_time or 0)}"
 
     def cached_local_media(self, item: Item) -> Path | None:
+        if not item.remote_has_media:
+            return None
         return self.cache.find_cached_media(item)
 
     def ensure_local_thumb(self, item: Item) -> Path | None:

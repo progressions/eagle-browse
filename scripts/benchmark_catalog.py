@@ -18,7 +18,8 @@ def run(root, label, use_catalog):
     library.load()
     elapsed = time.perf_counter() - start
     print(f"{label:8} {elapsed:.3f} s   {len(library.items)} items   "
-          f"{library.catalog_hits} reused", flush=True)
+          f"{library.catalog_hits} reused   "
+          f"{sum(it.preview_only for it in library.items)} preview only", flush=True)
     digest = hashlib.sha256()
     for item in library.items:
         # repr includes unordered sets. Use a stable subset covering every
@@ -26,7 +27,8 @@ def run(root, label, use_catalog):
         fields = (item.id, item.name, item.ext, item.tags, item.folders, item.path,
                   item.thumb, item.is_deleted, item.size, item.width, item.height,
                   item.annotation, item.modification_time, item.btime, item.created_time,
-                  item.star, item.duration, item.meta_stamp)
+                  item.star, item.duration, item.meta_stamp, item.preview_only,
+                  item.dangling_media_link, item.has_media)
         digest.update(repr(fields).encode())
     for sid in library.smart_folders_by_id:
         digest.update(repr((sid, [i.id for i in library.query(smart_folder_id=sid)])).encode())

@@ -1833,10 +1833,12 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
                 bits.append(f"{it.duration:.1f}s")
             if it.size:
                 bits.append(self._fmt_size(it.size))
+            has_media = self.library.has_media(it)
+            if not has_media:
+                bits.append("Original unavailable")
             self.insp_subtitle.set_text(" · ".join(bits))
             self.insp_path.set_text(str(it.remote_path or it.path))
             self._set_inspector_preview(it)
-            has_media = self.library.has_media(it)
             is_remote = bool(self.library.is_remote)
             if hasattr(self, "crop_btn"):
                 self.crop_btn.set_sensitive(

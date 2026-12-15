@@ -9,6 +9,7 @@ from library import (
     Folder,
     Item,
     SmartFolder,
+    _is_thumbnail,
     _parse_folders,
     _parse_smart_folders,
 )
@@ -79,7 +80,7 @@ def serialize_item(item: Item) -> dict[str, Any]:
         "duration": item.duration,
         "remote_path": remote_path,
         "has_thumb": has_thumb,
-        "has_media": True if not item.is_remote else bool(item.remote_has_media),
+        "has_media": item.has_media if item.is_remote else not item.preview_only,
     }
 
 
@@ -102,7 +103,8 @@ def deserialize_item(raw: dict[str, Any]) -> Item:
         duration = None
     remote_path = str(raw.get("remote_path") or f"{name}.{ext}" if ext else name)
     has_thumb = bool(raw.get("has_thumb", False))
-    has_media = bool(raw.get("has_media", True))
+    # Older servers may advertise the thumbnail as the original.
+    has_media = bool(raw.get("has_media", True)) and not _is_thumbnail(remote_path)
     return Item(
         id=item_id,
         name=name,
