@@ -7,6 +7,8 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.1.28] — 2026-12-14
+
 ### Changed
 
 - Index smart-folder rules in memory, reuse normalized search text and update grid pages in batches. Import checks skip unchanged directory listings while retrying incomplete items and continuing to check external metadata edits.
