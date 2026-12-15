@@ -173,6 +173,13 @@ remote is ahead). Untracked files are ignored for that check.
 
 Packaged commands never invoke this source updater.
 
+## Experimental SQLite startup index
+
+Set `EAGLE_BROWSE_SQLITE=1` to reuse metadata on subsequent local launches.
+The first launch builds a machine-local database. See the
+[SQLite catalog design and benchmark](docs/SQLITE_CATALOG.md) for scope,
+recovery and the read-only comparison.
+
 ## Testing
 
 Standard suite (also run by `makepkg` `check()`):

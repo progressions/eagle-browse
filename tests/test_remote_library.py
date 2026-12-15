@@ -16,6 +16,7 @@ from config import is_remote_library_spec, load_settings
 from integrations_queue import STATUS_FILE_MISSING, STATUS_OK, post_bust_enhance, post_edit
 from library import EagleLibrary, open_library
 from remote_library import RemoteEagleLibrary, RemoteMediaCache
+from remote_protocol import deserialize_item
 from server import EagleHTTPServer, LibraryServerState, create_server
 from sets import join_into_set
 from upscale_queue import post_upscale
@@ -193,6 +194,47 @@ class RemoteConfigTest(unittest.TestCase):
 
 
 class RemoteLibraryRoundTripTest(unittest.TestCase):
+    def test_legacy_thumbnail_path_is_not_remote_media(self) -> None:
+        item = deserialize_item({
+            "id": "IMAGE", "name": "image", "ext": "png",
+            "remote_path": "/library/images/IMAGE.info/image_thumbnail.png",
+            "has_media": True, "has_thumb": True,
+        })
+        self.assertTrue(item.remote_has_thumb)
+        self.assertFalse(item.has_media)
+
+    def test_preview_only_snapshot_and_media_endpoint(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            lib_dir = _make_sample_library(root)
+            iid = "M000000000001"
+            (lib_dir / "images" / f"{iid}.info" / "eunbi-cafe.png").unlink()
+            with _RunningServer(lib_dir) as srv:
+                remote = RemoteEagleLibrary(srv.url, cache_dir=root / "cache")
+                remote.load()
+                item = remote.items_by_id[iid]
+                self.assertFalse(remote.has_media(item))
+                self.assertIsNone(remote.ensure_local_media(item))
+                self.assertIsNone(remote.media_url_for(item))
+                self.assertEqual(remote.ensure_local_thumb(item).read_bytes(), _TINY_PNG)
+                with self.assertRaises(urllib.error.HTTPError) as error:
+                    urllib.request.urlopen(f"{srv.url}/v1/items/{iid}/media", timeout=5)
+                self.assertEqual(error.exception.code, 404)
+                error.exception.close()
+
+                # A client may have downloaded the preview as media before
+                # this fix. Ignore it even after the original returns.
+                stale = remote.cache.media_target_path(item)
+                stale.parent.mkdir(parents=True, exist_ok=True)
+                stale.write_bytes(b"preview")
+                self.assertIsNone(remote.cached_local_media(item))
+                (lib_dir / "images" / f"{iid}.info" / "eunbi-cafe.png").write_bytes(_TINY_PNG)
+                srv.state.poll_disk_changes(force=True)
+                self.assertIn(iid, remote.refresh_changed_items().changed)
+                self.assertTrue(remote.has_media(item))
+                self.assertIsNone(remote.cached_local_media(item))
+                self.assertEqual(remote.ensure_local_media(item).read_bytes(), _TINY_PNG)
+
     def test_snapshot_range_etag_and_cache(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)

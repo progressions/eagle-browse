@@ -7,6 +7,17 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.1.29] — 2026-12-15
+
+### Added
+
+- Opt-in local SQLite startup index and read-only comparison benchmark. See [SQLite catalog](docs/SQLITE_CATALOG.md).
+
+### Fixed
+
+- Validate cached IDs, record checksums and media paths before reusing SQLite rows.
+- Keep preview-only items browsable, mark unavailable originals and prevent thumbnail substitution in local and remote libraries.
+
 ## [0.1.28] — 2026-12-14
 
 ### Changed
@@ -242,7 +253,9 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 - Initial packaged release of the keyboard-first GTK Eagle.cool browser and inbox watcher.
 
-[Unreleased]: https://github.com/progressions/eagle-browse/compare/v0.1.27...HEAD
+[Unreleased]: https://github.com/progressions/eagle-browse/compare/v0.1.29...HEAD
+[0.1.29]: https://github.com/progressions/eagle-browse/compare/v0.1.28...v0.1.29
+[0.1.28]: https://github.com/progressions/eagle-browse/compare/v0.1.27...v0.1.28
 [0.1.27]: https://github.com/progressions/eagle-browse/compare/v0.1.26...v0.1.27
 [0.1.15]: https://github.com/progressions/eagle-browse/compare/v0.1.14...v0.1.15
 [0.1.14]: https://github.com/progressions/eagle-browse/compare/v0.1.13...v0.1.14

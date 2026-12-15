@@ -36,8 +36,9 @@ folder synced separately. Never delete synced originals to free local space.
 Dropbox [does not provide online-only files on Linux](https://help.dropbox.com/sync/sync-icons-linux).
 Selective sync acts on folders. Each Eagle `images/<id>.info` folder contains
 the original, preview and metadata together. Excluding an individual folder
-also hides that item's record from the local scanner. Removing just the original
-also breaks the scanner, which requires media to resolve the item.
+also hides that item's record from the local scanner. An item with metadata
+and a preview can still appear in the browser while its original is missing.
+The browser cannot retrieve the original from Dropbox automatically.
 
 A future Dropbox-backed library could keep the current Dropbox paths and
 use a separate working directory outside the sync tree.
