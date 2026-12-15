@@ -51,6 +51,9 @@ _MIME_TO_EXT: dict[str, str] = {
     "audio/ogg": ".ogg",
 }
 
+# All suffixes written by get_or_fetch_thumb, in common-image-first order.
+_THUMB_SUFFIXES = (*dict.fromkeys(_MIME_TO_EXT.values()), ".bin")
+
 _SAFE_SEGMENT_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _DOWNLOAD_CHUNK = 65536
 
@@ -115,8 +118,10 @@ class RemoteMediaCache:
         try:
             if not self.thumbs_dir.is_dir():
                 return None
-            for candidate in self.thumbs_dir.glob(f"{prefix}.*"):
-                if candidate.is_file() and not candidate.name.endswith(".part"):
+            # A glob scans the whole cache for every tile, twice on a miss.
+            for suffix in _THUMB_SUFFIXES:
+                candidate = self.thumbs_dir / (prefix + suffix)
+                if candidate.is_file():
                     self._touch(candidate)
                     return candidate
         except OSError:

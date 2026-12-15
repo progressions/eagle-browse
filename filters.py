@@ -189,20 +189,23 @@ def item_added_ms(item: Item) -> int:
     return t
 
 
+def within_start_ms(value: Any) -> int | None:
+    """Inclusive local midnight for a smart folder's relative day range."""
+    days = _within_days(value)
+    if days is None:
+        return None
+    start = datetime.combine(datetime.now().date() - timedelta(days=days - 1), dt_time.min)
+    return int(start.timestamp() * 1000)
+
+
 def timestamp_matches_rule(ms: int, method: str, value: Any) -> bool:
     """Smart-folder date rule. *ms* is item created or added time."""
     method = (method or "").lower()
     if ms <= 0:
         return False
     if method == "within":
-        days = _within_days(value)
-        if days is None:
-            return False
-        start = datetime.combine(
-            datetime.now().date() - timedelta(days=days - 1),
-            dt_time.min,
-        )
-        return ms >= int(start.timestamp() * 1000)
+        start = within_start_ms(value)
+        return start is not None and ms >= start
     day, extra = _rule_date_values(value)
     if day is None:
         return False

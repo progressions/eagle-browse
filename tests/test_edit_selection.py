@@ -212,3 +212,27 @@ class EditSelectionTest(unittest.TestCase):
         self.assertNotIn('ITEM1', [it.id for it in w._items])
         self.assertIsNot(w.library.query(smart_folder_id='sf-ready'), first)
         self.assert_current('ITEM2')
+
+    def test_one_model_notification_per_grid_page(self):
+        w = self.win
+        changes = []
+        w.store.connect('items-changed', lambda _, *args: changes.append(args))
+        self.refresh()
+        self.assertEqual(changes, [(0, 3, 3)])
+        w._all_items = w._all_items + w._items[:2]
+        self.assertTrue(Window._load_more_items(w, extra=2))
+        self.assertEqual(changes[-1], (3, 0, 2))
+        self.assertEqual(w.store.get_n_items(), len(w._items))
+
+    def test_remote_navigation_fetches_one_delta_and_keeps_notifications(self):
+        w = self.win
+        w.library.is_remote = True
+        w.library.scan_new_items = Mock()
+        w.library.refresh_changed_items = Mock()
+        w._queue_external_changes = Mock()
+        Window.refresh_items(w, reset_selection=True, revalidate=True)
+        while self.callbacks:
+            self.callbacks.pop(0)()
+        w.library.scan_new_items.assert_not_called()
+        w.library.refresh_changed_items.assert_called_once()
+        w._queue_external_changes.assert_called_once_with(w.library.refresh_changed_items.return_value)
