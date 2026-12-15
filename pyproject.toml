@@ -27,6 +27,7 @@ py-modules = [
   "clip_editor_hand",
   "config",
   "crop",
+  "eagle_catalog",
   "filters",
   "gsk_compat",
   "import_media",

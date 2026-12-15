@@ -7,6 +7,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+
+- Opt-in local SQLite startup index and read-only comparison benchmark. See [SQLite catalog](docs/SQLITE_CATALOG.md).
+
 ## [0.1.28] — 2026-12-14
 
 ### Changed

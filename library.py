@@ -7,6 +7,7 @@ import os
 import threading
 import time
 from collections import defaultdict
+from contextlib import nullcontext
 from dataclasses import dataclass, field, fields
 from datetime import date
 from pathlib import Path
@@ -180,7 +181,7 @@ def _load_json(path: Path) -> dict | list | None:
     try:
         with path.open("r", encoding="utf-8") as f:
             return json.load(f)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
         return None
 
 
@@ -277,6 +278,15 @@ def _item_from_dir(item_dir: Path) -> Item | None:
     if original is None:
         return None
 
+    return _item_from_metadata(item_dir, raw, stamp, original, thumb)
+
+
+def _item_from_metadata(
+    item_dir: Path, raw: dict, stamp: tuple[int, int, int, int] | None,
+    original: Path, thumb: Path | None,
+) -> Item:
+    name = raw.get("name") or item_dir.name
+    ext = (raw.get("ext") or "").lstrip(".")
     star_raw = raw.get("star")
     try:
         star = int(star_raw) if star_raw is not None else None
@@ -644,7 +654,9 @@ class _BrowseIndex:
 class EagleLibrary:
     is_remote: bool = False
 
-    def __init__(self, root: Path | str | None = None):
+    def __init__(self, root: Path | str | None = None, *, use_catalog: bool = False):
+        self.use_catalog = use_catalog
+        self.catalog_hits = 0
         self.root = Path(root or os.environ.get("EAGLE_LIBRARY", DEFAULT_LIBRARY)).expanduser()
         self.folders: list[Folder] = []
         self.folders_by_id: dict[str, Folder] = {}
@@ -757,18 +769,28 @@ class EagleLibrary:
 
         images_stamp = _file_stamp(images_dir)
         retry = []
+        self.catalog_hits = 0
         if images_dir.is_dir():
-            with os.scandir(images_dir) as entries:
+            if self.use_catalog:
+                from eagle_catalog import local_catalog
+
+                cache = local_catalog(self.root)
+            else:
+                cache = nullcontext(None)
+            with cache as catalog, os.scandir(images_dir) as entries:
+                read_item = catalog.read if catalog is not None else _item_from_dir
                 for entry in entries:
                     if not entry.name.endswith(".info") or not entry.is_dir():
                         continue
                     item_dir = Path(entry.path)
-                    item = _item_from_dir(item_dir)
+                    item = read_item(item_dir)
                     if item is None:
                         retry.append(item_dir)
                         continue
                     items.append(item)
                     items_by_id[item.id] = item
+                if catalog is not None:
+                    self.catalog_hits = catalog.hits
 
         # Default in-memory order: added-to-library (btime), not modificationTime.
         # File-birth values in the future (clock skew) must not sort above now.
@@ -1883,4 +1905,4 @@ def open_library(
                 else settings.remote_cache_mb * 1024 * 1024
             ),
         )
-    return EagleLibrary(chosen)
+    return EagleLibrary(chosen, use_catalog=os.environ.get("EAGLE_BROWSE_SQLITE") == "1")
