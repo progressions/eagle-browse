@@ -127,6 +127,9 @@ Copy Path copies real local cached file paths, and triage writes (rating, tags,
 folders, delete/restore, rename, notes, smart folders, sets) execute safely
 through the server host's `LibraryLock`.
 
+See [Local storage on Linux](docs/STORAGE.md) for a read-only report of
+original media older than 14 days and guidance on Dropbox selective sync.
+
 Default library: `~/Dropbox/ISAAC/GENNIE/Eunbi.library`
 
 Inline video preview uses GTK's GSK Vulkan renderer when `GSK_RENDERER` is
@@ -185,6 +188,17 @@ Optional large-catalog fixture / query timing (synthetic data only — no privat
 ```bash
 PYTHONPATH=. python3 scripts/synth_catalog.py --count 5000 --bench
 PYTHONPATH=. python3 scripts/synth_catalog.py --count 20000 --out /tmp/synth.library --bench --keep
+```
+
+Read-only browse timings for a local library and a temporary thumbnail cache
+with 10,000 synthetic entries. The script prints one load and initial search,
+then median times for the repeated operations. Cold counts include index
+construction. The folder benchmark includes disk validation, recount and query.
+It excludes GTK rendering. Compare the ordered result hashes on a stable library.
+
+```bash
+PYTHONPATH=. python scripts/benchmark_browse.py /path/to/Eagle.library
+PYTHONPATH=/path/to/other/checkout python scripts/benchmark_browse.py /path/to/Eagle.library
 ```
 
 Optional batch-write timing (disposable metadata, real backups and fsync):

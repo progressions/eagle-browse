@@ -7,6 +7,17 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.1.28] — 2026-12-14
+
+### Changed
+
+- Index smart-folder rules in memory, reuse normalized search text and update grid pages in batches. Import checks skip unchanged directory listings while retrying incomplete items and continuing to check external metadata edits.
+- Remote browsing looks up cached thumbnails by filename and performs one delta request per folder change.
+
+### Added
+
+- Read-only browse benchmarks and an import-age storage report under `scripts/`. See [Local storage on Linux](docs/STORAGE.md).
+
 ## [0.1.27] — 2026-12-09
 
 ### Added

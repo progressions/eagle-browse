@@ -6,6 +6,7 @@ import json
 import os
 import threading
 import time
+from collections import defaultdict
 from dataclasses import dataclass, field, fields
 from datetime import date
 from pathlib import Path
@@ -233,48 +234,30 @@ def _parse_smart_folders(
     return roots, by_id
 
 
-def _first_existing(paths: list[Path]) -> Path | None:
-    for p in paths:
-        if p.is_file():
-            return p
-    return None
-
-
 def _resolve_media_paths(item_dir: Path, name: str, ext: str) -> tuple[Path | None, Path | None]:
-    """Find original file and thumbnail inside an Eagle item folder."""
-    original = _first_existing(
-        [
-            item_dir / f"{name}.{ext}",
-            item_dir / f"{name}.{ext.lower()}",
-            item_dir / f"{name}.{ext.upper()}",
-        ]
-    )
-    thumb = _first_existing(
-        [
-            item_dir / f"{name}_thumbnail.png",
-            item_dir / f"{name}_thumbnail.jpg",
-            item_dir / f"{name}_thumbnail.webp",
-        ]
-    )
+    """Resolve both files with one directory read, retaining Eagle name priority."""
+    try:
+        with os.scandir(item_dir) as entries:
+            files = dict.fromkeys(e.name for e in entries if e.is_file())
+    except OSError:
+        return None, None
 
+    originals = (f"{name}.{suffix}" for suffix in (ext, ext.lower(), ext.upper()))
+    thumbs = (f"{name}_thumbnail.{suffix}" for suffix in ("png", "jpg", "webp"))
+    original = next((f for f in originals if f in files), None)
+    thumb = next((f for f in thumbs if f in files), None)
     if original is None or thumb is None:
-        try:
-            entries = list(item_dir.iterdir())
-        except OSError:
-            entries = []
-        for entry in entries:
-            if not entry.is_file() or entry.name == "metadata.json":
-                continue
-            lower = entry.name.lower()
+        for filename in files:
+            lower = filename.lower()
             if thumb is None and "_thumbnail." in lower:
-                thumb = entry
-            elif original is None and not lower.endswith((".json",)):
-                if ext and lower.endswith(f".{ext.lower()}"):
-                    original = entry
-                elif original is None and "_thumbnail." not in lower:
-                    original = entry
-
-    return original, thumb
+                thumb = filename
+            elif original is None and not lower.endswith(".json"):
+                if (ext and lower.endswith(f".{ext.lower()}")) or "_thumbnail." not in lower:
+                    original = filename
+    return (
+        item_dir / original if original else None,
+        item_dir / thumb if thumb else None,
+    )
 
 
 def _item_from_dir(item_dir: Path) -> Item | None:
@@ -359,6 +342,41 @@ def _type_matches(ext: str, value: str) -> bool:
     return e == v
 
 
+def _type_rule(ext: str, method: str, value: Any) -> bool:
+    ok = _type_matches(ext, str(value))
+    if method == "equal":
+        return ok
+    if method == "unequal":
+        return not ok
+    if method in ("intersection", "union"):
+        return ok
+    if method == "identity":
+        return not ok
+    return False
+
+
+def _rating_rule(star: int | None, method: str, value: Any) -> bool:
+    # Eagle stores stars as "star" on items; unrated → 0
+    star = 0 if star is None else int(star)
+    try:
+        target = int(value)
+    except (TypeError, ValueError):
+        return False
+    if method == "equal":
+        return star == target
+    if method == "unequal":
+        return star != target
+    if method in ("gt", "greater"):
+        return star > target
+    if method in ("lt", "less"):
+        return star < target
+    if method in ("gte", "ge"):
+        return star >= target
+    if method in ("lte", "le"):
+        return star <= target
+    return False
+
+
 def _eval_rule(item: Item, property_name: str, method: str, value: Any) -> bool:
     """
     Evaluate one Eagle smart-folder rule.
@@ -405,16 +423,7 @@ def _eval_rule(item: Item, property_name: str, method: str, value: Any) -> bool:
         return False
 
     if prop == "type":
-        ok = _type_matches(item.ext_lower, str(value))
-        if method == "equal":
-            return ok
-        if method == "unequal":
-            return not ok
-        if method in ("intersection", "union"):
-            return ok
-        if method == "identity":
-            return not ok
-        return False
+        return _type_rule(item.ext_lower, method, value)
 
     if prop == "name":
         name = item.name_lower
@@ -430,25 +439,7 @@ def _eval_rule(item: Item, property_name: str, method: str, value: Any) -> bool:
         return False
 
     if prop == "rating":
-        # Eagle stores stars as "star" on items; unrated → 0
-        star = 0 if item.star is None else int(item.star)
-        try:
-            target = int(value)
-        except (TypeError, ValueError):
-            return False
-        if method == "equal":
-            return star == target
-        if method == "unequal":
-            return star != target
-        if method in ("gt", "greater"):
-            return star > target
-        if method in ("lt", "less"):
-            return star < target
-        if method in ("gte", "ge"):
-            return star >= target
-        if method in ("lte", "le"):
-            return star <= target
-        return False
+        return _rating_rule(item.star, method, value)
 
     if prop == "annotation":
         text = (item.annotation or "").lower()
@@ -502,6 +493,154 @@ def eval_smart_conditions(item: Item, conditions: list[dict[str, Any]]) -> bool:
     return all(_eval_group(item, g) for g in conditions)
 
 
+def _search_text(item: Item) -> str:
+    return " ".join((item.id.lower(), item.name_lower, item.ext_lower,
+                     item.annotation.lower(), " ".join(item.tags).lower()))
+
+
+def _mask(positions: list[int]) -> int:
+    """One bit per catalog position. Pack in linear time even for dense fields."""
+    if not positions:
+        return 0
+    buf = bytearray(1 + positions[-1] // 8)
+    for pos in positions:
+        buf[pos >> 3] |= 1 << (pos & 7)
+    return int.from_bytes(buf, "little")
+
+
+_BYTE_POSITIONS = tuple(tuple(i for i in range(8) if byte & (1 << i))
+                        for byte in range(256))
+
+
+def _positions(mask: int) -> Iterable[int]:
+    """Walk hits in library order without repeatedly shifting a large integer."""
+    for offset, byte in enumerate(mask.to_bytes((mask.bit_length() + 7) // 8, "little")):
+        if byte:
+            for bit in _BYTE_POSITIONS[byte]:
+                yield offset * 8 + bit
+
+
+class _BrowseIndex:
+    """Read-only inverted index over one snapshot, shared by badges and queries."""
+
+    def __init__(self, items: list[Item], check: Callable[[], None]):
+        self.items = items
+        self.all = (1 << len(items)) - 1
+        deleted = []
+        tags = defaultdict(list)
+        folders = defaultdict(list)
+        types = defaultdict(list)
+        stars = defaultdict(list)
+        for i, item in enumerate(items):
+            if i % 512 == 0:
+                check()
+            if item.is_deleted:
+                deleted.append(i)
+            for tag in item.tag_set:
+                tags[tag].append(i)
+            for folder in item.folder_set:
+                folders[folder].append(i)
+            types[item.ext_lower].append(i)
+            stars[item.star or 0].append(i)
+        self.live = self.all ^ _mask(deleted)
+        # A full-width integer per rare tag (especially set:<id>) would
+        # require quadratic memory. Keep sparse postings as sorted positions.
+        threshold = max(8, len(items) // 256)
+        self.postings = {
+            prop: {key: _mask(rows) if len(rows) >= threshold else rows
+                   for key, rows in groups.items()}
+            for prop, groups in (("tags", tags), ("folders", folders))
+        }
+        # Store values, never live representative items. A concurrent rating
+        # change must not change how we evaluate every item with the same star.
+        self.buckets = {
+            prop: [(key, _mask(rows)) for key, rows in groups.items()]
+            for prop, groups in (("type", types), ("rating", stars))
+            if len(groups) <= 256  # fall back to a scan on high-cardinality input
+        }
+
+    def _rule(self, rule: dict) -> int | None:
+        prop = (rule.get("property") or "").lower()
+        method = (rule.get("method") or "").lower()
+        value = rule.get("value")
+        if prop in self.buckets:
+            result = 0
+            matches = _type_rule if prop == "type" else _rating_rule
+            for key, mask in self.buckets[prop]:
+                if matches(key, method, value):
+                    result |= mask
+            return result
+        if prop not in self.postings:
+            return None
+        require_all = method in ("subset", "contain", "all")
+        if not require_all and method not in ("intersection", "union", "identity"):
+            return None
+        keys = _as_str_list(value)
+        if prop == "tags":
+            keys = canonicalize_tags(keys)
+        result = self.all if require_all and keys else 0
+        for key in keys:
+            rows = self.postings[prop].get(key, 0)
+            mask = rows if isinstance(rows, int) else _mask(rows)
+            result = result & mask if require_all else result | mask
+        return self.all ^ result if method == "identity" else result
+
+    def _scan_rule(self, rule: dict, candidates: int, check: Callable[[], None]) -> int:
+        """Evaluate unindexed rules only where they can change this group's result."""
+        prop = (rule.get("property") or "").lower()
+        method = (rule.get("method") or "").lower()
+        value = rule.get("value")
+        if method == "within" and prop in ("createtime", "mtime", "btime", "importtime", "addedtime"):
+            from filters import item_created_ms, item_added_ms, within_start_ms
+
+            timestamp = item_created_ms if prop in ("createtime", "mtime") else item_added_ms
+            start = within_start_ms(value)
+            if start is None:
+                return 0
+
+            def matches(item: Item) -> bool:
+                ms = timestamp(item)
+                return ms > 0 and ms >= start
+        else:
+            def matches(item: Item) -> bool:
+                return _eval_rule(item, prop, method, value)
+
+        hits = []
+        for i in _positions(candidates):
+            check()
+            if matches(self.items[i]):
+                hits.append(i)
+        return _mask(hits)
+
+    def match(
+        self, conditions: list[dict], include_deleted: bool, check: Callable[[], None]
+    ) -> int:
+        candidates = self.all if include_deleted else self.live
+        for group in conditions:
+            rules = group.get("rules") or []
+            use_or = str(group.get("match")).upper() == "OR"
+            group_mask = 0 if use_or and rules else candidates
+            residual = []
+            for rule in rules:
+                mask = self._rule(rule)
+                if mask is None:
+                    residual.append(rule)
+                else:
+                    group_mask = group_mask | mask if use_or else group_mask & mask
+            for rule in residual:
+                pending = candidates & ~group_mask if use_or else group_mask
+                if not pending:
+                    break
+                mask = self._scan_rule(rule, pending, check)
+                group_mask = group_mask | mask if use_or else mask
+            if str(group.get("boolean")).upper() == "FALSE":
+                group_mask = ~group_mask
+            candidates &= group_mask
+            if not candidates:
+                break
+        return candidates
+
+
 class EagleLibrary:
     is_remote: bool = False
 
@@ -515,6 +654,11 @@ class EagleLibrary:
         self.items_by_id: dict[str, Item] = {}
         self.folder_paths: dict[str, str] = {}  # id -> "Parent / Child"
         self.smart_folder_paths: dict[str, str] = {}
+        self._images_stamp: tuple[int, int, int, int] | None = None
+        self._retry_dirs: list[Path] = []
+        self._last_dir_scan = 0.0
+        self._browse_index: _BrowseIndex | None = None
+        self._search_rows: list[str] | None = None
         self._query_cache: dict[tuple, list[Item]] = {}
         self._query_cache_day = date.today()
         self._all_tags_cache: list[str] | None = None
@@ -580,6 +724,8 @@ class EagleLibrary:
     def _clear_derived_caches(self) -> None:
         """Drop derived caches and bump generation. Caller must hold ``_lock``."""
         self._query_cache.clear()
+        self._browse_index = None
+        self._search_rows = None
         self._all_tags_cache = None
         self._user_tags_cache = None
         self._cache_generation += 1
@@ -609,15 +755,20 @@ class EagleLibrary:
         items: list[Item] = []
         items_by_id: dict[str, Item] = {}
 
+        images_stamp = _file_stamp(images_dir)
+        retry = []
         if images_dir.is_dir():
-            for item_dir in images_dir.iterdir():
-                if not item_dir.is_dir():
-                    continue
-                item = _item_from_dir(item_dir)
-                if item is None:
-                    continue
-                items.append(item)
-                items_by_id[item.id] = item
+            with os.scandir(images_dir) as entries:
+                for entry in entries:
+                    if not entry.name.endswith(".info") or not entry.is_dir():
+                        continue
+                    item_dir = Path(entry.path)
+                    item = _item_from_dir(item_dir)
+                    if item is None:
+                        retry.append(item_dir)
+                        continue
+                    items.append(item)
+                    items_by_id[item.id] = item
 
         # Default in-memory order: added-to-library (btime), not modificationTime.
         # File-birth values in the future (clock skew) must not sort above now.
@@ -633,6 +784,9 @@ class EagleLibrary:
         with self._lock:
             self.items = items
             self.items_by_id = items_by_id
+            self._images_stamp = images_stamp
+            self._retry_dirs = retry
+            self._last_dir_scan = time.monotonic()
             self._clear_derived_caches()
 
     def reload_metadata_trees(self) -> None:
@@ -662,13 +816,26 @@ class EagleLibrary:
     ) -> int:
         """How many non-deleted items match inherited + own conditions."""
         all_c = list(inherited or []) + list(conditions or [])
-        n = 0
-        for item in self.items:
-            if item.is_deleted:
-                continue
-            if eval_smart_conditions(item, all_c):
-                n += 1
-        return n
+        index = self._get_browse_index()
+        return index.match(all_c, False, lambda: None).bit_count()
+
+    def prepare_browse_index(self) -> None:
+        """Warm the sidebar on the GUI load worker before creating the rows."""
+        if self.smart_folders:
+            self._get_browse_index()
+
+    def _get_browse_index(self, check: Callable[[], None] = lambda: None) -> _BrowseIndex:
+        with self._lock:
+            if self._browse_index is not None:
+                return self._browse_index
+            snapshot = self.items[:]
+            generation = self._cache_generation
+        index = _BrowseIndex(snapshot, check)
+        check()
+        with self._lock:
+            if generation == self._cache_generation:
+                self._browse_index = index
+        return index
 
     def upsert_item(self, item: Item) -> Item:
         """Insert or replace one item in the in-memory model. No disk scan."""
@@ -714,27 +881,52 @@ class EagleLibrary:
     def scan_new_items(self) -> list[Item]:
         """Load any .info folders that are not already in memory."""
         images_dir = self.root / "images"
-        if not images_dir.is_dir():
-            return []
+        # Changes inside a half-synced .info directory do not touch its
+        # parent. Retry those paths even when the directory stamp is stable.
+        stamp = _file_stamp(images_dir)
+        now = time.monotonic()
         with self._lock:
-            known = set(self.items_by_id)
+            snapshot = self.items_by_id
+            rescan = (
+                stamp is None or stamp != self._images_stamp
+                or now - self._last_dir_scan >= 30
+            )
+            if rescan:
+                known = set(snapshot)
+            else:
+                pending = self._retry_dirs
+        if rescan:
+            try:
+                with os.scandir(images_dir) as entries:
+                    pending = [
+                        Path(e.path) for e in entries
+                        if e.name.endswith(".info")
+                        and e.name.removesuffix(".info") not in known and e.is_dir()
+                    ]
+            except OSError:
+                return []
         new: list[Item] = []
-        try:
-            dirs = images_dir.iterdir()
-        except OSError:
-            return []
-        for item_dir in dirs:
-            if not item_dir.is_dir() or not item_dir.name.endswith(".info"):
-                continue
-            iid = item_dir.name.removesuffix(".info")
-            if iid in known:
-                continue
+        retry = []
+        for item_dir in pending:
             item = _item_from_dir(item_dir)
             if item is None:
+                retry.append(item_dir)
                 continue
-            self.upsert_item(item)
-            known.add(item.id)
+            with self._lock:
+                if snapshot is not self.items_by_id:
+                    return new
+                if item.id in snapshot:
+                    continue
+                self.items.insert(0, item)
+                snapshot[item.id] = item
+                self._clear_derived_caches()
             new.append(item)
+        with self._lock:
+            if snapshot is self.items_by_id:
+                self._images_stamp = stamp
+                self._retry_dirs = retry
+                if rescan:
+                    self._last_dir_scan = now
         return new
 
     def refresh_changed_items(
@@ -879,7 +1071,12 @@ class EagleLibrary:
             cached = self._query_cache.get(cache_key)
             if cached is not None:
                 return cached
-            items_snapshot = self.items[:]
+            # Reuse normalized text across keystrokes, never search results.
+            full_search = bool(
+                tokens and not smart_folder_id and not folder_id and limit is None
+            )
+            search_rows = self._search_rows if full_search else None
+            items_snapshot = [] if smart_folder_id else self.items[:]
             cache_generation = self._cache_generation
 
         folder_ids: set[str] | None = None
@@ -890,41 +1087,28 @@ class EagleLibrary:
                 else {folder_id}
             )
 
-        smart: SmartFolder | None = None
-        pool: list[Item]
+        pool: Iterable[Item] = items_snapshot
         if smart_folder_id:
             smart = self.smart_folders_by_id.get(smart_folder_id)
             if smart is None:
                 return []
-            # Nested smart folders: filter parent results (much cheaper than full scan)
-            if smart.parent_id and not tokens:
-                parent_pool = self.query(
-                    smart_folder_id=smart.parent_id,
-                    include_deleted=include_deleted,
-                    images_only=images_only,
-                    cancelled=cancelled,
-                )
-                pool = []
-                for item in parent_pool:
-                    check_cancelled()
-                    if eval_smart_conditions(item, smart.conditions):
-                        pool.append(item)
-                if limit is not None:
-                    pool = pool[:limit]
+            index = self._get_browse_index(check_cancelled)
+            mask = index.match(smart.inherited_conditions, include_deleted, check_cancelled)
+            pool = (index.items[i] for i in _positions(mask))
+
+        if full_search and search_rows is None:
+            search_rows = []
+            for item in items_snapshot:
                 check_cancelled()
-                with self._lock:
-                    if (
-                        cache_generation == self._cache_generation
-                        and len(self._query_cache) < 256
-                    ):
-                        self._query_cache[cache_key] = pool
-                return pool
-            pool = items_snapshot
-        else:
-            pool = items_snapshot
+                search_rows.append(_search_text(item))
+            check_cancelled()
+            with self._lock:
+                if cache_generation == self._cache_generation:
+                    self._search_rows = search_rows
 
         results: list[Item] = []
-        for item in pool:
+        other_tokens = tokens[1:]
+        for pos, item in enumerate(pool):
             check_cancelled()
             if not include_deleted and item.is_deleted:
                 continue
@@ -932,27 +1116,15 @@ class EagleLibrary:
                 continue
             if folder_ids is not None and item.folder_set.isdisjoint(folder_ids):
                 continue
-            if smart is not None and not eval_smart_conditions(
-                item, smart.inherited_conditions
-            ):
-                continue
             if tokens:
-                hay = " ".join(
-                    [
-                        item.id.lower(),
-                        item.name_lower,
-                        item.ext_lower,
-                        item.annotation.lower(),
-                        " ".join(item.tags).lower(),
-                    ]
-                )
-                if not all(tok in hay for tok in tokens):
+                hay = search_rows[pos] if search_rows is not None else _search_text(item)
+                if tokens[0] not in hay or (other_tokens and not all(t in hay for t in other_tokens)):
                     continue
             results.append(item)
             if limit is not None and len(results) >= limit:
                 break
 
-        # Only cache unbounded smart/folder views (search changes too often)
+        # Keep search results out of the view cache.
         if not tokens:
             check_cancelled()
             with self._lock:
@@ -1008,9 +1180,10 @@ class EagleLibrary:
         """Number of non-deleted items matching a smart folder."""
         if fresh:
             self.invalidate_smart_folder_cache(smart_folder_id)
-        return len(
-            self.query(smart_folder_id=smart_folder_id, include_deleted=False)
-        )
+        smart = self.smart_folders_by_id.get(smart_folder_id)
+        if smart is None:
+            return 0
+        return self.count_conditions(smart.inherited_conditions)
 
     def count_special_view(self, view: str) -> int:
         """Number of non-deleted items in Untagged / Uncategorized virtual views."""

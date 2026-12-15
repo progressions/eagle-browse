@@ -977,6 +977,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
                 return
             try:
                 self.library.load()
+                self.library.prepare_browse_index()
                 err = None
             except Exception as exc:  # noqa: BLE001
                 err = exc
@@ -2761,7 +2762,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         """Sidebar label with live count, e.g. 'images (12)'."""
         n = self._smart_counts.get(sf.id)
         if n is None:
-            # Prefer cached query; first open of a large tree is still O(n) once
+            # Count directly against the index prepared on the load worker.
             try:
                 n = self.library.count_smart_folder(sf.id, fresh=False)
             except Exception:  # noqa: BLE001
@@ -3369,9 +3370,9 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
             return False
         self._loading_more = True
         try:
-            for it in self._all_items[have:want]:
-                self._items.append(it)
-                self.store.append(ItemObject(it))
+            page = self._all_items[have:want]
+            self._items.extend(page)
+            self.store.splice(have, 0, [ItemObject(it) for it in page])
         finally:
             self._loading_more = False
         self._rebuild_scope_text()
@@ -3486,9 +3487,9 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
                         kept.append(candidate)
                 return kept
 
-            # Scan disk only when changing sidebar scope. Library mutation
-            # methods invalidate derived caches at the point of change.
-            if reset_selection:
+            # A remote delta includes imports and edits. Fetching twice also
+            # loses the first response's change notifications.
+            if reset_selection and not (revalidate and self.library.is_remote):
                 try:
                     self.library.scan_new_items()
                 except Exception:  # noqa: BLE001
@@ -3604,9 +3605,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
                     self._update_special_count_label(special, total)
                 self._all_items = items
                 self._items = page
-                self.store.remove_all()
-                for item in page:
-                    self.store.append(ItemObject(item))
+                self.store.splice(0, self.store.get_n_items(), [ItemObject(it) for it in page])
 
                 id_to_idx = {it.id: i for i, it in enumerate(page)}
 
@@ -4384,10 +4383,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         idx = self.selection.get_selected()
         if idx == Gtk.INVALID_LIST_POSITION:
             idx = 0
-        items = list(self._items)
-        self.store.remove_all()
-        for item in items:
-            self.store.append(ItemObject(item))
+        self.store.splice(0, self.store.get_n_items(), [ItemObject(it) for it in self._items])
         n = self.store.get_n_items()
         if n and int(idx) < n:
             self.selection.set_selected(int(idx))
@@ -7431,14 +7427,15 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         def work() -> None:
             unknown: list[str] = []
             try:
-                for p in images.iterdir():
-                    if self._shutdown.is_set():
-                        break
-                    if not p.is_dir() or not p.name.endswith(".info"):
-                        continue
-                    iid = p.name.removesuffix(".info")
-                    if iid not in self.library.items_by_id:
-                        unknown.append(iid)
+                with os.scandir(images) as entries:
+                    for entry in entries:
+                        if self._shutdown.is_set():
+                            break
+                        if not entry.name.endswith(".info"):
+                            continue
+                        iid = entry.name.removesuffix(".info")
+                        if iid not in self.library.items_by_id and entry.is_dir():
+                            unknown.append(iid)
             except OSError:
                 unknown = []
 
@@ -9845,6 +9842,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
                 return
             try:
                 self.library.load()
+                self.library.prepare_browse_index()
                 err = None
             except Exception as exc:  # noqa: BLE001
                 err = exc
