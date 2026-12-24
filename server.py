@@ -179,8 +179,8 @@ class LibraryServerState:
         with self._lock:
             return self._revision
 
-    def load(self) -> None:
-        self.library.load()
+    def load(self, *, optimistic: bool = False) -> None:
+        self.library.load(optimistic=optimistic)
         self._capture_disk_mtimes()
         with self._lock:
             self._snapshot_cache_rev = -1
@@ -215,6 +215,24 @@ class LibraryServerState:
             self._watcher = None
 
     def _watch_loop(self) -> None:
+        if self.library.loaded_optimistically and not self._stop_event.is_set():
+            try:
+                ext = self.library.reconcile_catalog(cancelled=self._stop_event.is_set)
+                with self._lock:
+                    trees_changed = False
+                    if ext.trees_changed:
+                        try:
+                            self.library.reload_metadata_trees()
+                            trees_changed = True
+                        except Exception:  # noqa: BLE001
+                            pass
+                    if ext.changed or trees_changed:
+                        self._record_change_unlocked(
+                            changed_ids=ext.changed, trees_changed=trees_changed
+                        )
+                    self._capture_disk_mtimes()
+            except Exception:  # noqa: BLE001
+                pass
         while not self._stop_event.wait(self.watch_interval_s):
             try:
                 self.poll_disk_changes()
@@ -995,13 +1013,16 @@ def create_server(
     token: str | None = None,
     watch_interval_s: float = 2.0,
     quiet: bool = False,
+    optimistic: bool = False,
 ) -> tuple[EagleHTTPServer, LibraryServerState]:
     """Load the library and construct a ready-to-serve EagleHTTPServer."""
-    lib = EagleLibrary(library_root)
+    from eagle_catalog import catalog_enabled
+
+    lib = EagleLibrary(library_root, use_catalog=catalog_enabled())
     state = LibraryServerState(
         lib, token=token, watch_interval_s=watch_interval_s
     )
-    state.load()
+    state.load(optimistic=optimistic)
     httpd = EagleHTTPServer((host, int(port)), state, quiet=quiet)
     return httpd, state
 
@@ -1059,6 +1080,7 @@ def main(argv: list[str] | None = None) -> int:
         token=args.token or None,
         watch_interval_s=args.watch_interval,
         quiet=args.quiet,
+        optimistic=True,
     )
     elapsed = time.monotonic() - t0
     print(

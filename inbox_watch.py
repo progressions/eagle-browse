@@ -23,6 +23,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -383,10 +384,18 @@ def run_loop(
         LOG.error("inbox not found: %s", inbox)
         return 1
 
-    library = EagleLibrary(library_path)
+    from eagle_catalog import catalog_enabled
+
+    library = EagleLibrary(library_path, use_catalog=catalog_enabled())
     LOG.info("loading library %s …", library_path)
-    library.load()
+    library.load(optimistic=not once)
     LOG.info("library ready · %d items · inbox %s · dup=%s", len(library.items), inbox, dup_policy)
+    if library.loaded_optimistically:
+        threading.Thread(
+            target=library.reconcile_catalog,
+            name="eagle-inbox-reconcile",
+            daemon=True,
+        ).start()
 
     sizes: dict[str, int] = {}
     zip_sizes: dict[str, int] = {}

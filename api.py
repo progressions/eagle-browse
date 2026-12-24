@@ -102,13 +102,54 @@ def _smart_to_dict(sf: SmartFolder, library: EagleLibrary) -> dict[str, Any]:
 class EagleAPI:
     """High-level query + mutate interface for agents."""
 
-    def __init__(self, library: Path | str | None = None, *, auto_load: bool = True):
+    def __init__(
+        self,
+        library: Path | str | None = None,
+        *,
+        auto_load: bool = True,
+        lazy: bool = False,
+    ):
         self.library = open_library(library)
-        if auto_load:
-            self.library.load()
+        self._trees_loaded = False
+        self._fully_loaded = False
+        if auto_load and not lazy:
+            self._ensure_loaded()
+
+    def _ensure_trees(self) -> None:
+        if self._trees_loaded or self._fully_loaded:
+            return
+        if self.library.is_remote:
+            self.library.reload_metadata_trees()
+        else:
+            self.library.load_metadata_trees()
+        self._trees_loaded = True
+
+    def _ensure_loaded(self) -> None:
+        if self._fully_loaded:
+            return
+        self.library.load(optimistic=True)
+        if getattr(self.library, "loaded_optimistically", False):
+            # Pick up any newly imported .info folders in O(1) when images/ mtime is unchanged.
+            self.library.scan_new_items()
+        self._trees_loaded = True
+        self._fully_loaded = True
+
+    def _ensure_items(self, item_ids: list[str]) -> None:
+        if self._fully_loaded:
+            return
+        if self.library.is_remote:
+            self._ensure_loaded()
+            return
+        self._ensure_trees()
+        for raw_id in item_ids:
+            iid = str(raw_id or "").strip()
+            if iid and iid not in self.library.items_by_id:
+                self.library.load_item(iid)
 
     def reload(self) -> dict[str, Any]:
-        self.library.load()
+        self.library.load(optimistic=False)
+        self._trees_loaded = True
+        self._fully_loaded = True
         return {
             "ok": True,
             "items": len(self.library.items),
@@ -121,6 +162,7 @@ class EagleAPI:
 
     def resolve_folder(self, name_or_path_or_id: str) -> str | None:
         """Return folder id from id, full path, or unique leaf name."""
+        self._ensure_trees()
         key = (name_or_path_or_id or "").strip()
         if not key:
             return None
@@ -146,6 +188,7 @@ class EagleAPI:
 
     def resolve_smart_folder(self, name_or_path_or_id: str) -> str | None:
         """Return smart folder id from id, path like 'Eunbi/images', or name."""
+        self._ensure_trees()
         key = (name_or_path_or_id or "").strip()
         if not key:
             return None
@@ -204,6 +247,7 @@ class EagleAPI:
 
         *folder* / *smart_folder* accept names, paths, or ids.
         """
+        self._ensure_loaded()
         fid = folder_id or (self.resolve_folder(folder) if folder else None)
         if folder and not fid:
             return {"ok": False, "error": f"Unknown folder: {folder}", "items": [], "total": 0}
@@ -295,6 +339,7 @@ class EagleAPI:
         }
 
     def get(self, item_id: str) -> dict[str, Any]:
+        self._ensure_items([item_id])
         it = self.library.items_by_id.get(item_id)
         if it is None:
             return {"ok": False, "error": f"Unknown item: {item_id}"}
@@ -309,10 +354,11 @@ class EagleAPI:
         from sets import join_into_set
 
         sid = (source_id or "").strip()
+        raw = [child_ids] if isinstance(child_ids, str) else list(child_ids)
+        self._ensure_items([sid, *[str(c or "").strip() for c in raw]])
         src = self.library.items_by_id.get(sid)
         if src is None:
             return {"ok": False, "error": f"Unknown item: {sid or '(empty)'}"}
-        raw = [child_ids] if isinstance(child_ids, str) else list(child_ids)
         children: list[Item] = []
         for cid in raw:
             cid = str(cid or "").strip()
@@ -349,6 +395,7 @@ class EagleAPI:
         tag_list = [t.strip() for t in tag_list if t and str(t).strip()]
         if not ids or not tag_list:
             return {"ok": False, "error": "item_ids and tags required"}
+        self._ensure_items(ids)
         try:
             if len(ids) == 1:
                 if add:
@@ -398,6 +445,7 @@ class EagleAPI:
             return {"ok": False, "error": f"Unknown folders: {unresolved}"}
         if not ids or not fids:
             return {"ok": False, "error": "item_ids and folders required"}
+        self._ensure_items(ids)
         try:
             if len(ids) == 1:
                 if add:
@@ -428,6 +476,7 @@ class EagleAPI:
         star = int(rating)
         if star < 0 or star > 5:
             return {"ok": False, "error": "rating must be 0–5"}
+        self._ensure_items(ids)
         try:
             if len(ids) == 1:
                 self.library.update_item(ids[0], star=star if star else None)
@@ -446,6 +495,7 @@ class EagleAPI:
         """Set Eagle annotation (notes). Empty string or None clears."""
         ids = [item_ids] if isinstance(item_ids, str) else list(item_ids)
         text = "" if annotation is None else str(annotation)
+        self._ensure_items(ids)
         try:
             if len(ids) == 1:
                 self.library.update_item(ids[0], annotation=text)
@@ -516,6 +566,7 @@ class EagleAPI:
         iid = (item_id or "").strip()
         if not iid:
             return {"ok": False, "error": "item id required"}
+        self._ensure_items([iid])
         item = self.library.items_by_id.get(iid)
         if item is None:
             return {"ok": False, "error": f"Unknown item id: {iid}"}
@@ -563,6 +614,7 @@ class EagleAPI:
                 self.library.items_by_id[out.id] = out
                 self.library.items.insert(0, out)
             self.library._invalidate_caches()  # noqa: SLF001
+            self.library._sync_catalog_items([out])  # noqa: SLF001
         except WriteError as exc:
             return {"ok": False, "error": str(exc)}
         except Exception as exc:  # noqa: BLE001
@@ -595,6 +647,7 @@ class EagleAPI:
         iid = (item_id or "").strip()
         if not iid:
             return {"ok": False, "error": "item id required"}
+        self._ensure_items([iid])
         item = self.library.items_by_id.get(iid)
         if item is None:
             return {"ok": False, "error": f"Unknown item id: {iid}"}
@@ -646,6 +699,7 @@ class EagleAPI:
         iid = (item_id or "").strip()
         if not iid:
             return {"ok": False, "error": "item id required"}
+        self._ensure_items([iid])
         item = self.library.items_by_id.get(iid)
         if item is None:
             return {"ok": False, "error": f"Unknown item id: {iid}"}
@@ -662,6 +716,7 @@ class EagleAPI:
             self.library.items_by_id[out.id] = out
             self.library.items.insert(0, out)
             self.library._invalidate_caches()  # noqa: SLF001
+            self.library._sync_catalog_items([out])  # noqa: SLF001
         except WriteError as exc:
             return {"ok": False, "error": str(exc)}
         except Exception as exc:  # noqa: BLE001
@@ -677,12 +732,14 @@ class EagleAPI:
     # ── Catalog ───────────────────────────────────────────────────────
 
     def list_tags(self, *, limit: int | None = None) -> dict[str, Any]:
+        self._ensure_loaded()
         tags = self.library.all_tags()
         if limit is not None:
             tags = tags[: int(limit)]
         return {"ok": True, "count": len(tags), "tags": tags}
 
     def list_folders(self) -> dict[str, Any]:
+        self._ensure_trees()
         rows = []
         for folder, depth in self.library.flatten_folders():
             rows.append(
@@ -697,6 +754,7 @@ class EagleAPI:
         return {"ok": True, "count": len(rows), "folders": rows}
 
     def list_smart_folders(self) -> dict[str, Any]:
+        self._ensure_trees()
         rows = []
         for sf, depth in self.library.flatten_smart_folders():
             rows.append(
@@ -712,6 +770,7 @@ class EagleAPI:
         return {"ok": True, "count": len(rows), "smart_folders": rows}
 
     def get_smart_folder(self, name_or_path_or_id: str) -> dict[str, Any]:
+        self._ensure_loaded()
         sid = self.resolve_smart_folder(name_or_path_or_id)
         if not sid:
             return {"ok": False, "error": f"Unknown smart folder: {name_or_path_or_id}"}

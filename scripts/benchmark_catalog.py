@@ -1,4 +1,4 @@
-"""Compare disk, build and warm loads with a disposable local SQLite catalog."""
+"""Compare disk, build, validated and optimistic warm loads with SQLite v3."""
 
 import argparse
 import gc
@@ -12,23 +12,26 @@ from eagle_catalog import catalog_path
 from library import EagleLibrary
 
 
-def run(root, label, use_catalog):
+def run(root, label, use_catalog, *, optimistic=False):
     library = EagleLibrary(root, use_catalog=use_catalog)
     start = time.perf_counter()
-    library.load()
+    library.load(optimistic=optimistic)
     elapsed = time.perf_counter() - start
-    print(f"{label:8} {elapsed:.3f} s   {len(library.items)} items   "
-          f"{library.catalog_hits} reused   "
-          f"{sum(it.preview_only for it in library.items)} preview only", flush=True)
+    print(
+        f"{label:10} {elapsed:.3f} s   {len(library.items)} items   "
+        f"{library.catalog_hits} reused   "
+        f"opt={library.loaded_optimistically}",
+        flush=True,
+    )
     digest = hashlib.sha256()
     for item in library.items:
-        # repr includes unordered sets. Use a stable subset covering every
-        # persisted field, plus the resolved paths and item order.
-        fields = (item.id, item.name, item.ext, item.tags, item.folders, item.path,
-                  item.thumb, item.is_deleted, item.size, item.width, item.height,
-                  item.annotation, item.modification_time, item.btime, item.created_time,
-                  item.star, item.duration, item.meta_stamp, item.preview_only,
-                  item.dangling_media_link, item.has_media)
+        fields = (
+            item.id, item.name, item.ext, item.tags, item.folders, item.path,
+            item.thumb, item.is_deleted, item.size, item.width, item.height,
+            item.annotation, item.modification_time, item.btime, item.created_time,
+            item.star, item.duration, item.meta_stamp, item.preview_only,
+            item.dangling_media_link, item.has_media,
+        )
         digest.update(repr(fields).encode())
     for sid in library.smart_folders_by_id:
         digest.update(repr((sid, [i.id for i in library.query(smart_folder_id=sid)])).encode())
@@ -45,10 +48,18 @@ def main():
     with TemporaryDirectory(dir=cache_home) as cache:
         os.environ["XDG_CACHE_HOME"] = cache
         original = run(root, "disk", False)
-        for label in ("build", "warm 1", "warm 2", "warm 3"):
+        for label, optimistic in (
+            ("build", False),
+            ("val 1", False),
+            ("val 2", False),
+            ("opt 1", True),
+            ("opt 2", True),
+            ("opt 3", True),
+        ):
             gc.collect()
-            if run(root, label, True) != original:
-                raise SystemExit("Results changed. Recheck on a stable library.")
+            digest = run(root, label, True, optimistic=optimistic)
+            if not optimistic and digest != original:
+                raise SystemExit("Validated results changed. Recheck on a stable library.")
         print(f"Matching records and folder order. Catalog {catalog_path(root).stat().st_size / 2**20:.1f} MiB")
 
 

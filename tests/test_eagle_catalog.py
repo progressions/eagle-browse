@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from api import _item_to_dict
+from api import EagleAPI, _item_to_dict
 from write import WriteError
 from eagle_catalog import catalog_path, local_catalog
 from library import EagleLibrary, open_library
@@ -23,21 +23,26 @@ class CatalogTest(unittest.TestCase):
         self.root = self.tmp.root
         cache = TemporaryDirectory()
         self.addCleanup(cache.cleanup)
-        env = patch.dict(os.environ, XDG_CACHE_HOME=cache.name, EAGLE_BROWSE_SQLITE="1")
+        env = patch.dict(os.environ, XDG_CACHE_HOME=cache.name)
         env.start()
         self.addCleanup(env.stop)
+        os.environ.pop("EAGLE_BROWSE_SQLITE", None)
         self.path = catalog_path(self.root)
 
-    def load(self, hits):
+    def load(self, hits, *, optimistic=False):
         lib = open_library(self.root)
-        lib.load()
+        lib.load(optimistic=optimistic)
         self.assertEqual(lib.catalog_hits, hits)
         return lib
 
-    def test_opt_in_and_cache_isolation(self):
+    def test_default_on_opt_out_and_cache_isolation(self):
         with patch.dict(os.environ, EAGLE_BROWSE_SQLITE="0"):
             self.load(0)
         self.assertFalse(self.path.exists())
+        # Enabled by default when EAGLE_BROWSE_SQLITE is unset.
+        self.load(0)
+        self.assertTrue(self.path.exists())
+        self.load(3)
         other = TempLibrary()
         self.addCleanup(other.cleanup)
         self.assertNotEqual(catalog_path(other.root), self.path)
@@ -66,6 +71,54 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual(before, {p: p.stat().st_mtime_ns for p in self.root.rglob("*")})
         self.assertEqual(warm.refresh_changed_items().changed, [])
 
+    def test_optimistic_load_and_background_reconcile(self):
+        self.tmp.external_edit("ITEM1", tags=["ready"], star=5, annotation="note")
+        disk = EagleLibrary(self.root)
+        disk.load()
+        # First call builds v3 catalog even when optimistic=True (cold fallback).
+        cold = self.load(0, optimistic=True)
+        self.assertFalse(cold.loaded_optimistically)
+        self.assertEqual(disk.items, cold.items)
+
+        # Warm optimistic load reads SQLite without scanning or stat'ing images/.
+        with patch("eagle_catalog._item_from_dir", side_effect=AssertionError("reparse")), \
+                patch("os.scandir", side_effect=AssertionError("scandir")):
+            fast = self.load(3, optimistic=True)
+        self.assertTrue(fast.loaded_optimistically)
+        self.assertEqual(disk.items, fast.items)
+        self.assertEqual(fast.count_smart_folder("sf-ready"), 1)
+
+        # Simulate offline changes (edit + delete + add) then reconcile.
+        existing_ref = fast.items_by_id["ITEM0"]
+        self.tmp.external_edit("ITEM0", tags=["ready"], star=3)
+        shutil.rmtree(self.tmp.item_dir("ITEM2"))
+        added_dir = self.tmp.item_dir("ADDED")
+        added_dir.mkdir()
+        (added_dir / "new.png").write_bytes(b"png")
+        (added_dir / "metadata.json").write_text(
+            json.dumps({"id": "ADDED", "name": "new", "ext": "png", "tags": ["ready"]})
+        )
+
+        # Cancelled reconcile must never prune SQLite or mutate partial state.
+        cancelled = fast.reconcile_catalog(cancelled=lambda: True)
+        self.assertEqual(cancelled.changed, [])
+        self.assertTrue(fast.loaded_optimistically)
+
+        changes = fast.reconcile_catalog()
+        self.assertFalse(fast.loaded_optimistically)
+        self.assertEqual(set(changes.changed), {"ITEM0", "ITEM2", "ADDED"})
+        # Live Item identity is preserved across in-place update.
+        self.assertIs(fast.items_by_id["ITEM0"], existing_ref)
+        self.assertEqual(existing_ref.star, 3)
+        self.assertNotIn("ITEM2", fast.items_by_id)
+        self.assertIn("ADDED", fast.items_by_id)
+        self.assertEqual(fast.count_smart_folder("sf-ready"), 3)
+
+        # Reconcile also persisted the diff into SQLite v3.
+        next_fast = self.load(3, optimistic=True)
+        self.assertEqual(set(next_fast.items_by_id), {"ITEM0", "ITEM1", "ADDED"})
+        self.assertEqual(next_fast.items_by_id["ITEM0"].star, 3)
+
     def test_new_edited_removed_and_partial_items(self):
         self.load(0)
         self.tmp.external_edit("ITEM0", tags=["ready"])
@@ -80,7 +133,7 @@ class CatalogTest(unittest.TestCase):
         self.assertEqual(lib.count_smart_folder("sf-ready"), 1)
         meta.write_text(json.dumps({"id": "NEW", "name": "image", "ext": "jpg"}))
         self.assertEqual([it.id for it in lib.scan_new_items()], ["NEW"])
-        self.load(2)
+        # scan_new_items persisted NEW to SQLite incrementally.
         self.load(3)
         with sqlite3.connect(self.path) as db:
             self.addCleanup(db.close)
@@ -107,7 +160,8 @@ class CatalogTest(unittest.TestCase):
         lib.update_item("ITEM1", add_tags=["ready"])
         self.tmp.external_edit("ITEM2", star=5)
         self.assertIn("ITEM2", lib.refresh_changed_items().changed)
-        reopened = self.load(1)
+        # Incremental SQLite updates keep all 3 rows warm across restart.
+        reopened = self.load(3)
         self.assertEqual(reopened.items_by_id["ITEM2"].star, 5)
         self.assertEqual(reopened.count_smart_folder("sf-ready"), 1)
 
@@ -129,7 +183,7 @@ class CatalogTest(unittest.TestCase):
         with sqlite3.connect(self.path) as db:
             self.addCleanup(db.close)
             db.execute("UPDATE items SET original='../escape' WHERE item_id='ITEM0'")
-            db.execute("UPDATE items SET metadata='{' WHERE item_id='ITEM1'")
+            db.execute("UPDATE items SET tags=? WHERE item_id='ITEM1'", ("\x1ejson:{",))
         self.assertEqual(self.load(1).items_by_id["ITEM0"].path.name, "asset0.png")
         self.load(3)
 
@@ -162,8 +216,7 @@ class CatalogTest(unittest.TestCase):
         disk = self.load(0)
         with sqlite3.connect(self.path) as db:
             self.addCleanup(db.close)
-            db.execute("UPDATE items SET metadata=json_set(metadata, '$.isDeleted', 1) "
-                       "WHERE item_id='ITEM0'")
+            db.execute("UPDATE items SET is_deleted=1 WHERE item_id='ITEM0'")
             db.execute("UPDATE items SET original='stray.png' WHERE item_id='ITEM1'")
             db.execute("UPDATE items SET original=thumbnail WHERE item_id='ITEM2'")
         self.assertEqual(self.load(0).items, disk.items)
@@ -240,10 +293,45 @@ class CatalogTest(unittest.TestCase):
         db = sqlite3.connect(self.path)
         try:
             db.execute("BEGIN EXCLUSIVE")
+            self.tmp.external_edit("ITEM0", star=4)
+            # WAL allows reads even during a writer lock; commit warns cleanly without failing load.
             with self.assertLogs("eagle_catalog", level="WARNING"):
-                self.assertEqual(len(self.load(0).items), 3)
+                lib = self.load(2)
+                self.assertEqual(lib.items_by_id["ITEM0"].star, 4)
         finally:
             db.close()
         self.path.write_bytes(b"damaged database")
         with self.assertLogs("eagle_catalog", level="WARNING"):
             self.assertEqual(len(self.load(0).items), 3)
+
+    def test_lazy_api_fast_paths_avoid_full_scan(self):
+        self.load(0)
+        api = EagleAPI(self.root, lazy=True)
+        # folders / smart-folder list / get / tag edits must not scan images/.
+        images_dir = (self.root / "images").resolve()
+        real_scandir = os.scandir
+
+        def guarded_scandir(target="."):
+            if Path(target).resolve() == images_dir:
+                raise AssertionError("unexpected full scan of images/")
+            return real_scandir(target)
+
+        with patch("os.scandir", side_effect=guarded_scandir):
+            self.assertTrue(api.list_folders()["ok"])
+            self.assertTrue(api.list_smart_folders()["ok"])
+            got = api.get("ITEM1")
+            self.assertTrue(got["ok"])
+            self.assertEqual(got["item"]["id"], "ITEM1")
+            tagged = api.add_tags("ITEM1", ["ready"])
+            self.assertTrue(tagged["ok"])
+        # Optimistic search sees the tag edit persisted to SQLite AND picks up a brand-new item.
+        added = self.tmp.item_dir("NEWCLI")
+        added.mkdir()
+        (added / "fresh.png").write_bytes(b"png")
+        (added / "metadata.json").write_text(
+            json.dumps({"id": "NEWCLI", "name": "fresh", "ext": "png", "tags": ["ready"]})
+        )
+        api2 = EagleAPI(self.root, lazy=True)
+        res = api2.search(tags=["ready"])
+        self.assertTrue(res["ok"])
+        self.assertEqual({it["id"] for it in res["items"]}, {"ITEM1", "NEWCLI"})

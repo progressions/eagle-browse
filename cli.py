@@ -552,21 +552,48 @@ def main(argv: list[str] | None = None) -> int:
     as_json = bool(args.json or args.compact)
     compact = bool(args.compact)
 
-    try:
-        api = EagleAPI(args.library)
-    except Exception as exc:  # noqa: BLE001
-        if as_json:
-            _emit_json({"ok": False, "error": str(exc)}, compact=compact)
-        else:
-            _err(str(exc))
-        return 1
-
     def out(data: dict[str, Any], human) -> int:
         if as_json:
             _emit_json(data, compact=compact)
         else:
             human(data)
         return 0 if data.get("ok", True) else 2
+
+    if args.cmd == "backfill-pf":
+        try:
+            from backfill_pf_tags import backfill, resolve_library
+
+            library = resolve_library(args.library or None)
+            stats = backfill(
+                library,
+                dry_run=bool(args.dry_run),
+                limit=args.limit,
+            )
+            return out(
+                {"ok": stats.get("errors", 0) == 0, **stats},
+                lambda d: print(
+                    "summary: "
+                    f"scanned={d['scanned']} candidates={d['candidates']} "
+                    f"would_change={d['would_change']} updated={d['updated']} "
+                    f"skipped={d['skipped']} errors={d['errors']} "
+                    f"dry_run={bool(d['dry_run'])}"
+                ),
+            )
+        except Exception as exc:  # noqa: BLE001
+            if as_json:
+                _emit_json({"ok": False, "error": str(exc)}, compact=compact)
+            else:
+                _err(str(exc))
+            return 1
+
+    try:
+        api = EagleAPI(args.library, lazy=True)
+    except Exception as exc:  # noqa: BLE001
+        if as_json:
+            _emit_json({"ok": False, "error": str(exc)}, compact=compact)
+        else:
+            _err(str(exc))
+        return 1
 
     try:
         if args.cmd == "reload":
@@ -676,26 +703,6 @@ def main(argv: list[str] | None = None) -> int:
 
         if args.cmd == "tags":
             return out(api.list_tags(), _fmt_tags)
-
-        if args.cmd == "backfill-pf":
-            from backfill_pf_tags import backfill, resolve_library
-
-            library = resolve_library(args.library or None)
-            stats = backfill(
-                library,
-                dry_run=bool(args.dry_run),
-                limit=args.limit,
-            )
-            return out(
-                {"ok": stats.get("errors", 0) == 0, **stats},
-                lambda d: print(
-                    "summary: "
-                    f"scanned={d['scanned']} candidates={d['candidates']} "
-                    f"would_change={d['would_change']} updated={d['updated']} "
-                    f"skipped={d['skipped']} errors={d['errors']} "
-                    f"dry_run={bool(d['dry_run'])}"
-                ),
-            )
 
         if args.cmd == "folders":
             return out(api.list_folders(), _fmt_folders)

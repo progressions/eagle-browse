@@ -703,6 +703,7 @@ class EagleLibrary:
     def __init__(self, root: Path | str | None = None, *, use_catalog: bool = False):
         self.use_catalog = use_catalog
         self.catalog_hits = 0
+        self.loaded_optimistically = False
         self.root = Path(root or os.environ.get("EAGLE_LIBRARY", DEFAULT_LIBRARY)).expanduser()
         self.folders: list[Folder] = []
         self.folders_by_id: dict[str, Folder] = {}
@@ -788,7 +789,18 @@ class EagleLibrary:
         self._user_tags_cache = None
         self._cache_generation += 1
 
-    def load(self) -> None:
+    def _sync_catalog_items(self, items: Iterable[Item]) -> None:
+        if not self.use_catalog or self.is_remote:
+            return
+        batch = list(items)
+        if not batch:
+            return
+        from eagle_catalog import upsert_items
+
+        upsert_items(self.root, batch)
+
+    def load_metadata_trees(self) -> None:
+        """Read folders and smart folders from metadata.json without scanning items."""
         if not self.root.is_dir():
             raise FileNotFoundError(f"Eagle library not found: {self.root}")
 
@@ -809,34 +821,65 @@ class EagleLibrary:
         self.smart_folder_paths = {}
         self._build_smart_folder_paths(self.smart_folders, [])
 
+    def load(self, *, optimistic: bool = False) -> None:
+        self.load_metadata_trees()
+
         images_dir = self.root / "images"
+        self.catalog_hits = 0
+        self.loaded_optimistically = False
+
+        if optimistic and self.use_catalog and images_dir.is_dir():
+            from eagle_catalog import load_snapshot
+
+            snap = load_snapshot(self.root)
+            if snap is not None:
+                items, items_by_id, cached_images_stamp = snap
+                with self._lock:
+                    self.items = items
+                    self.items_by_id = items_by_id
+                    self._images_stamp = cached_images_stamp
+                    self._retry_dirs = []
+                    self._last_dir_scan = 0.0
+                    self.catalog_hits = len(items)
+                    self.loaded_optimistically = True
+                    self._clear_derived_caches()
+                return
+
         items: list[Item] = []
         items_by_id: dict[str, Item] = {}
-
         images_stamp = _file_stamp(images_dir)
         retry = []
-        self.catalog_hits = 0
         if images_dir.is_dir():
             if self.use_catalog:
                 from eagle_catalog import local_catalog
 
-                cache = local_catalog(self.root)
+                cache = local_catalog(self.root, images_stamp=images_stamp)
             else:
                 cache = nullcontext(None)
             with cache as catalog, os.scandir(images_dir) as entries:
-                read_item = catalog.read if catalog is not None else _item_from_dir
-                for entry in entries:
-                    if not entry.name.endswith(".info") or not entry.is_dir():
-                        continue
-                    item_dir = Path(entry.path)
-                    item = read_item(item_dir)
-                    if item is None:
-                        retry.append(item_dir)
-                        continue
-                    items.append(item)
-                    items_by_id[item.id] = item
                 if catalog is not None:
+                    read_item = catalog.read
+                    for entry in entries:
+                        if not entry.name.endswith(".info") or not entry.is_dir():
+                            continue
+                        item = read_item(entry.path)
+                        if item is None:
+                            retry.append(Path(entry.path))
+                            continue
+                        items.append(item)
+                        items_by_id[item.id] = item
                     self.catalog_hits = catalog.hits
+                else:
+                    for entry in entries:
+                        if not entry.name.endswith(".info") or not entry.is_dir():
+                            continue
+                        item_dir = Path(entry.path)
+                        item = _item_from_dir(item_dir)
+                        if item is None:
+                            retry.append(item_dir)
+                            continue
+                        items.append(item)
+                        items_by_id[item.id] = item
 
         # Default in-memory order: added-to-library (btime), not modificationTime.
         # File-birth values in the future (clock skew) must not sort above now.
@@ -856,6 +899,116 @@ class EagleLibrary:
             self._retry_dirs = retry
             self._last_dir_scan = time.monotonic()
             self._clear_derived_caches()
+
+    def reconcile_catalog(
+        self, *, cancelled: Callable[[], bool] | None = None
+    ) -> ExternalChanges:
+        """Reconcile an optimistically-loaded library against disk and update SQLite.
+
+        Safe to run on a background thread while the UI is active. Updates
+        existing Item objects in place (preserving UI references), inserts new
+        items, removes deleted folders, and commits diffs to SQLite v3 only
+        after a complete enumeration.
+        """
+        result = ExternalChanges()
+        tree_stamp = _file_stamp(self.root / "metadata.json")
+        if tree_stamp is not None and tree_stamp != self._tree_stamp:
+            result.trees_changed = True
+
+        images_dir = self.root / "images"
+        if not images_dir.is_dir():
+            self.loaded_optimistically = False
+            return result
+
+        with self._lock:
+            old_stamps = {it.id: it.meta_stamp for it in self.items}
+
+        images_stamp = _file_stamp(images_dir)
+        disk_items: dict[str, Item] = {}
+        retry: list[Path] = []
+        was_cancelled = False
+
+        if self.use_catalog:
+            from eagle_catalog import local_catalog
+
+            cache = local_catalog(self.root, images_stamp=images_stamp)
+        else:
+            cache = nullcontext(None)
+
+        with cache as catalog, os.scandir(images_dir) as entries:
+            for n, entry in enumerate(entries):
+                if cancelled is not None and n % 256 == 0 and cancelled():
+                    was_cancelled = True
+                    break
+                if not entry.name.endswith(".info") or not entry.is_dir():
+                    continue
+                result.checked += 1
+                item = (
+                    catalog.read(entry.path)
+                    if catalog is not None
+                    else _item_from_dir(Path(entry.path))
+                )
+                if item is None:
+                    retry.append(Path(entry.path))
+                    continue
+                disk_items[item.id] = item
+            if was_cancelled and catalog is not None:
+                # Never commit a partial scan to SQLite.
+                catalog.unseen.clear()
+                catalog.updates.clear()
+                catalog.invalid.clear()
+
+        if was_cancelled:
+            return result
+
+        now_ms = int(time.time() * 1000)
+
+        def added_key(i: Item) -> int:
+            t = int(i.btime or 0)
+            if t <= 0 or t > now_ms + 60_000:
+                t = int(i.modification_time or 0)
+            return t
+
+        with self._lock:
+            added_or_removed = False
+            # Remove items no longer on disk.
+            missing_ids = [iid for iid in self.items_by_id if iid not in disk_items]
+            if missing_ids:
+                missing_set = set(missing_ids)
+                self.items = [it for it in self.items if it.id not in missing_set]
+                for iid in missing_ids:
+                    self.items_by_id.pop(iid, None)
+                    result.changed.append(iid)
+                added_or_removed = True
+
+            # Update changed items in place and append new items.
+            for iid, fresh in disk_items.items():
+                existing = self.items_by_id.get(iid)
+                if existing is None:
+                    self.items.append(fresh)
+                    self.items_by_id[iid] = fresh
+                    result.changed.append(iid)
+                    added_or_removed = True
+                    continue
+                if existing.meta_stamp != old_stamps.get(iid):
+                    continue  # edited in-process while reconcile was scanning
+                if fresh == existing:
+                    existing.meta_stamp = fresh.meta_stamp
+                    continue
+                for name in _ITEM_SYNC_FIELDS:
+                    setattr(existing, name, getattr(fresh, name))
+                result.changed.append(iid)
+
+            if added_or_removed:
+                self.items.sort(key=added_key, reverse=True)
+            if result.changed:
+                self._clear_derived_caches()
+            self._images_stamp = images_stamp
+            self._retry_dirs = retry
+            self._last_dir_scan = time.monotonic()
+            self.loaded_optimistically = False
+
+        return result
 
     def reload_metadata_trees(self) -> None:
         """Re-read folders + smart folders from metadata.json. Does not rescan items."""
@@ -929,7 +1082,9 @@ class EagleLibrary:
         item = _item_from_dir(item_dir)
         if item is None:
             return None
-        return self.upsert_item(item)
+        upserted = self.upsert_item(item)
+        self._sync_catalog_items([upserted])
+        return upserted
 
     def ingest_imported(self, item_id: str) -> Item | None:
         """Load a newly imported item and join it to a source set if the name
@@ -995,6 +1150,8 @@ class EagleLibrary:
                 self._retry_dirs = retry
                 if rescan:
                     self._last_dir_scan = now
+        if new:
+            self._sync_catalog_items(new)
         return new
 
     def refresh_changed_items(
@@ -1045,6 +1202,7 @@ class EagleLibrary:
                 continue
             stale.append((it, item_dir, old_stamp))
 
+        changed_items: list[Item] = []
         for it, item_dir, old_stamp in stale:
             if cancelled is not None and cancelled():
                 break
@@ -1067,6 +1225,9 @@ class EagleLibrary:
                 # query can cache a result computed from the old values.
                 self._clear_derived_caches()
                 result.changed.append(it.id)
+                changed_items.append(it)
+        if changed_items:
+            self._sync_catalog_items(changed_items)
         return result
 
     def _build_folder_paths(self, folders: list[Folder], prefix: list[str]) -> None:
@@ -1443,6 +1604,10 @@ class EagleLibrary:
                     it.id, now_mono=now_after, skipped=skipped_after
                 )
             )
+        if written:
+            self._sync_catalog_items(
+                it for iid, _dur in written if (it := self.items_by_id.get(iid)) is not None
+            )
         return DurationBackfillBatch(
             written=written, probed=probed, remaining=remaining
         )
@@ -1683,6 +1848,10 @@ class EagleLibrary:
         except WriteError as exc:
             return [], [str(exc)]
         self._invalidate_caches()
+        if ok_ids:
+            self._sync_catalog_items(
+                it for iid in ok_ids if (it := self.items_by_id.get(iid)) is not None
+            )
         return ok_ids, errors
 
     def update_item(
@@ -1707,12 +1876,14 @@ class EagleLibrary:
         from write import write_session
 
         with write_session(self.root):
-            return self._update_item_unlocked(
+            updated = self._update_item_unlocked(
                 item_id, star=star, annotation=annotation,
                 set_tags=set_tags, add_tags=add_tags, remove_tags=remove_tags,
                 set_folders=set_folders, add_folders=add_folders,
                 remove_folders=remove_folders,
             )
+        self._sync_catalog_items([updated])
+        return updated
 
     def rename_item(self, item_id: str, new_name: str) -> Item:
         """Rename the item stem. Media file and matching thumbnails move with it."""
@@ -1736,6 +1907,7 @@ class EagleLibrary:
         item.modification_time = int(time.time() * 1000)
         self._refresh_item_derived(item)
         self._invalidate_caches()
+        self._sync_catalog_items([item])
         return item
 
     def update_items_batch(
@@ -1759,21 +1931,24 @@ class EagleLibrary:
 
         ok = 0
         errors: list[str] = []
+        updated_items: list[Item] = []
         # One lock for the whole batch
         try:
             with write_session(self.root), batch_item_writes(self.root) as updates:
                 for done, iid in enumerate(item_ids, 1):
                     try:
                         # Nested session would re-lock; do inner write without new lock
-                        self._update_item_unlocked(
-                            iid,
-                            star=star,
-                            annotation=annotation,
-                            add_tags=add_tags,
-                            remove_tags=remove_tags,
-                            add_folders=add_folders,
-                            remove_folders=remove_folders,
-                            mtime_updates=updates,
+                        updated_items.append(
+                            self._update_item_unlocked(
+                                iid,
+                                star=star,
+                                annotation=annotation,
+                                add_tags=add_tags,
+                                remove_tags=remove_tags,
+                                add_folders=add_folders,
+                                remove_folders=remove_folders,
+                                mtime_updates=updates,
+                            )
                         )
                         ok += 1
                     except WriteError as exc:
@@ -1784,6 +1959,8 @@ class EagleLibrary:
                         progress(done, len(item_ids))
         except WriteError as exc:
             return 0, [str(exc)]
+        if updated_items:
+            self._sync_catalog_items(updated_items)
         return ok, errors
 
     def import_inbox(
@@ -1951,4 +2128,6 @@ def open_library(
                 else settings.remote_cache_mb * 1024 * 1024
             ),
         )
-    return EagleLibrary(chosen, use_catalog=os.environ.get("EAGLE_BROWSE_SQLITE") == "1")
+    from eagle_catalog import catalog_enabled
+
+    return EagleLibrary(chosen, use_catalog=catalog_enabled())
