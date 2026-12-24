@@ -7,6 +7,15 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.1.30] — 2026-12-24
+
+### Changed
+
+- Enable the local SQLite catalog (v3, normalized typed columns, WAL mode) by default for `eagle-browse`, `eagle-api`, `eagle-server`, and `eagle-inbox-watch`. Set `EAGLE_BROWSE_SQLITE=0` to fall back to a plain disk scan.
+- Start the GUI, `eagle-server`, and `eagle-inbox-watch` optimistically from SQLite v3 without synchronous per-item `stat()` calls or JSON parsing, overlap GUI catalog preload with GTK4/Libadwaita initialization, and reconcile against disk asynchronously in the background.
+- Persist local metadata edits, imports, renames, duration backfills, and external refreshes incrementally into SQLite v3 so the catalog stays warm across restarts.
+- Add lazy fast paths in `eagle-api` (`folders`, `smart-folder list`, `get`, single/multi-ID mutations, and `backfill-pf`) that avoid scanning the entire library, and use optimistic SQLite v3 + incremental new-import scan for `search`.
+
 ## [0.1.29] — 2026-12-15
 
 ### Added

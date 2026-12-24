@@ -345,7 +345,13 @@ def _thumb_path_for(item: Item) -> str | None:
 
 
 class EagleBrowseWindow(Adw.ApplicationWindow):
-    def __init__(self, app: Adw.Application, library: EagleLibrary):
+    def __init__(
+        self,
+        app: Adw.Application,
+        library: EagleLibrary,
+        *,
+        preloaded: tuple[threading.Event, list[BaseException | None]] | None = None,
+    ):
         # Default under a typical Omarchy scrolling-layout column (~1230px
         # on Ginger at 1.5x). A larger default plus GridView min_columns=4
         # made the window wider than the column and clipped the inspector.
@@ -358,6 +364,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         self.set_size_request(720, 400)
         mark_gui_running()
         self.library = library
+        self._preloaded = preloaded
         self.current_folder_id: str | None = None
         self.current_smart_folder_id: str | None = None
         # Virtual views: None | "untagged" | "uncategorized" | "set"
@@ -968,42 +975,99 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         self.status_left.set_text("Loading library…")
 
     def _start_library_load(self) -> None:
-        """Scan the library off the UI thread so the window can appear first."""
+        """Load the library off the UI thread (using any preloaded snapshot)."""
         if self._shutdown.is_set():
+            return
+
+        preloaded = self._preloaded
+        self._preloaded = None
+
+        def apply(err: BaseException | None) -> bool:
+            if err is not None:
+                self._on_library_load_failed(err)
+                return False
+            self._library_ready = True
+            if getattr(self.library, "is_remote", False):
+                self.set_title(f"Eagle Browse — {self.library.display_location()}")
+            self.search.set_sensitive(True)
+            if self.center_stack.get_visible_child_name() == "loading":
+                self.center_stack.set_visible_child_name("grid")
+            self._load_sidebar_state()
+            self._rebuild_set_counts(force=True)
+            self._populate_sidebar(select_current=True)
+            self.refresh_items()
+            self._start_inbox_watch()
+            self._start_external_change_watch()
+            if getattr(self.library, "loaded_optimistically", False):
+                self._start_catalog_reconcile()
+            self._start_duration_backfill()
+            return False
+
+        if preloaded is not None:
+            done_evt, err_box = preloaded
+            if done_evt.is_set():
+                self._ui_idle(lambda: apply(err_box[0]))
+                return
+
+            def wait_preloaded() -> None:
+                while not done_evt.wait(0.05):
+                    if self._shutdown.is_set():
+                        return
+                if not self._shutdown.is_set():
+                    self._ui_idle(lambda: apply(err_box[0]))
+
+            threading.Thread(
+                target=wait_preloaded, name="eagle-library-wait", daemon=True
+            ).start()
             return
 
         def work() -> None:
             if self._shutdown.is_set():
                 return
             try:
-                self.library.load()
+                self.library.load(optimistic=True)
                 self.library.prepare_browse_index()
-                err = None
+                err: BaseException | None = None
             except Exception as exc:  # noqa: BLE001
                 err = exc
 
-            def apply() -> bool:
-                if err is not None:
-                    self._on_library_load_failed(err)
-                    return False
-                self._library_ready = True
-                if getattr(self.library, "is_remote", False):
-                    self.set_title(f"Eagle Browse — {self.library.display_location()}")
-                self.search.set_sensitive(True)
-                if self.center_stack.get_visible_child_name() == "loading":
-                    self.center_stack.set_visible_child_name("grid")
-                self._load_sidebar_state()
-                self._rebuild_set_counts(force=True)
-                self._populate_sidebar(select_current=True)
-                self.refresh_items()
-                self._start_inbox_watch()
-                self._start_external_change_watch()
-                self._start_duration_backfill()
-                return False
-
-            self._ui_idle(apply)
+            self._ui_idle(lambda: apply(err))
 
         threading.Thread(target=work, name="eagle-library-load", daemon=True).start()
+
+    def _start_catalog_reconcile(self) -> None:
+        """Verify an optimistic SQLite startup against disk in the background."""
+        if self._shutdown.is_set() or getattr(self.library, "is_remote", False):
+            return
+        if self._ext_refresh_running:
+            return
+        self._ext_refresh_running = True
+        self._ext_refresh_last = time.monotonic()
+        library = self.library
+
+        def work() -> None:
+            try:
+                changes: ExternalChanges | None = library.reconcile_catalog(
+                    cancelled=self._shutdown.is_set
+                )
+            except Exception:  # noqa: BLE001
+                changes = None
+
+            def done() -> bool:
+                self._ext_refresh_running = False
+                if changes is not None:
+                    self._queue_external_changes(changes)
+                    self._apply_external_changes()
+                if self._ext_refresh_again:
+                    self._ext_refresh_again = False
+                    self._start_external_refresh()
+                return False
+
+            self._ui_idle(done)
+
+        threading.Thread(
+            target=work, name="eagle-catalog-reconcile", daemon=True
+        ).start()
 
     def _start_duration_backfill(self) -> None:
         """ffprobe audio/video that Eagle stored without duration; then refresh.
@@ -10626,13 +10690,20 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
 
 
 class EagleBrowseApp(Adw.Application):
-    def __init__(self, library_spec: Path | str):
+    def __init__(
+        self,
+        library_spec: Path | str,
+        *,
+        library: EagleLibrary | None = None,
+        preloaded: tuple[threading.Event, list[BaseException | None]] | None = None,
+    ):
         super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.FLAGS_NONE)
         self.library_spec = library_spec
         self.library_path = (
             Path(library_spec) if not is_remote_library_spec(library_spec) else Path(str(library_spec))
         )
-        self.library = open_library(library_spec)
+        self.library = library if library is not None else open_library(library_spec)
+        self._preloaded = preloaded
         self.connect("activate", self._on_activate)
         self.connect("shutdown", self._on_shutdown)
 
@@ -10656,8 +10727,29 @@ class EagleBrowseApp(Adw.Application):
         # No active window: either first launch, or a zombie process after a
         # compositor kill left us running. Show chrome immediately; the
         # library scan runs in a background thread (see _start_library_load).
-        window = EagleBrowseWindow(app, self.library)
+        preloaded = self._preloaded
+        self._preloaded = None
+        window = EagleBrowseWindow(app, self.library, preloaded=preloaded)
         window.present()
+
+
+def _start_preload(
+    library: EagleLibrary,
+) -> tuple[threading.Event, list[BaseException | None]]:
+    done = threading.Event()
+    err_box: list[BaseException | None] = [None]
+
+    def work() -> None:
+        try:
+            library.load(optimistic=True)
+            library.prepare_browse_index()
+        except Exception as exc:  # noqa: BLE001
+            err_box[0] = exc
+        finally:
+            done.set()
+
+    threading.Thread(target=work, name="eagle-library-preload", daemon=True).start()
+    return done, err_box
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -10670,17 +10762,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
-    configure_gsk_renderer()
-    Adw.init()
-    from theme import apply_omarchy_theme  # noqa: PLC0415
-
-    apply_omarchy_theme()
     target: str | Path = (
         args.library.strip()
         if is_remote_library_spec(args.library)
         else Path(args.library).expanduser()
     )
-    app = EagleBrowseApp(target)
+    library = open_library(target)
+    # Overlap SQLite snapshot load with GTK4/Libadwaita initialization.
+    preloaded = _start_preload(library)
+
+    configure_gsk_renderer()
+    Adw.init()
+    from theme import apply_omarchy_theme  # noqa: PLC0415
+
+    apply_omarchy_theme()
+    app = EagleBrowseApp(target, library=library, preloaded=preloaded)
     return app.run(None)
 
 

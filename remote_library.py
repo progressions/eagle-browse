@@ -409,7 +409,7 @@ class RemoteEagleLibrary(EagleLibrary):
             self.smart_folder_paths = {}
             self._build_smart_folder_paths(self.smart_folders, [])
 
-    def load(self) -> None:
+    def load(self, *, optimistic: bool = False) -> None:
         data = self._request_json("GET", "/v1/snapshot", timeout=max(self.timeout_s, 30.0))
         items: list[Item] = []
         items_by_id: dict[str, Item] = {}
@@ -433,6 +433,11 @@ class RemoteEagleLibrary(EagleLibrary):
             self.items = items
             self.items_by_id = items_by_id
             self._clear_derived_caches()
+
+    def reconcile_catalog(
+        self, *, cancelled: Callable[[], bool] | None = None
+    ) -> ExternalChanges:
+        return ExternalChanges()
 
     def reload_metadata_trees(self) -> None:
         data = self._request_json("GET", "/v1/trees")
