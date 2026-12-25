@@ -21,12 +21,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
-import sys
 from pathlib import Path
 from typing import Any
 
 from library import (
-    DEFAULT_LIBRARY,
     DEFAULT_LIBRARY_SPEC,
     EagleLibrary,
     Item,
@@ -35,12 +33,7 @@ from library import (
 )
 from write import (
     WriteError,
-    _count_smart_subtree,
-    create_smart_folder_node,
-    delete_smart_folder_node,
-    move_smart_folder_node,
     update_smart_folder_node,
-    write_session,
 )
 
 # Same sentinel write.update_smart_folder_node uses for “leave parent as-is”.

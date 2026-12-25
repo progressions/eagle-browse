@@ -5,16 +5,10 @@ from __future__ import annotations
 import threading
 import unittest
 
-from shutdown_gate import idle_allowed, wrap_idle_callback
+from shutdown_gate import wrap_idle_callback
 
 
 class ShutdownGateTest(unittest.TestCase):
-    def test_idle_allowed_tracks_event(self) -> None:
-        ev = threading.Event()
-        self.assertTrue(idle_allowed(ev))
-        ev.set()
-        self.assertFalse(idle_allowed(ev))
-
     def test_wrap_skips_callback_after_shutdown(self) -> None:
         ev = threading.Event()
         ran: list[int] = []

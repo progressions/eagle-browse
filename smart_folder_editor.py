@@ -41,7 +41,6 @@ from smart_folder_rules import (  # noqa: E402
     DateRule,
     EditorGroup,
     EditorRule,
-    EditorSpec,
     RatingRule,
     TagsRule,
     empty_spec,
@@ -50,12 +49,7 @@ from smart_folder_rules import (  # noqa: E402
     spec_from_folder,
     summarize_conditions,
 )
-from write import (  # noqa: E402
-    WriteError,
-    create_smart_folder_node,
-    update_smart_folder_node,
-    write_session,
-)
+from write import WriteError  # noqa: E402
 
 
 class SmartFolderEditor(Gtk.Window):

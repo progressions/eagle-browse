@@ -18,7 +18,6 @@ from config import (  # noqa: F401
     DEFAULT_LIBRARY_SPEC,
     inbox_path,
     is_remote_library_spec,
-    library_path,
     library_spec,
 )
 from write import canonicalize_tags
@@ -776,9 +775,6 @@ class EagleLibrary:
         except OSError:
             mt = 0.0
         return f"{path_str}@{size}@{mt:.3f}"
-
-    def promptforge_path_for(self, item: Item) -> str:
-        return item.remote_path or str(item.path)
 
     def _clear_derived_caches(self) -> None:
         """Drop derived caches and bump generation. Caller must hold ``_lock``."""
@@ -1986,27 +1982,6 @@ class EagleLibrary:
             if getattr(r, "ok", False) and getattr(r, "item_id", None) and not getattr(r, "reused", False):
                 self.ingest_imported(r.item_id)
         return results
-
-    def import_path(
-        self,
-        path: Path | str,
-        *,
-        folder_ids: list[str] | None = None,
-        tags: list[str] | None = None,
-        move_source: bool = True,
-    ):
-        from import_media import import_file
-
-        result = import_file(
-            self.root,
-            Path(path),
-            folder_ids=folder_ids,
-            tags=tags,
-            move_source=move_source,
-        )
-        if result.ok and result.item_id and not result.reused:
-            self.ingest_imported(result.item_id)
-        return result
 
     def _update_item_unlocked(
         self,

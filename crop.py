@@ -21,7 +21,7 @@ gi.require_version("Gtk", "4.0")
 gi.require_version("Gdk", "4.0")
 gi.require_version("GdkPixbuf", "2.0")
 
-from gi.repository import Gdk, GdkPixbuf, GLib, Gtk  # noqa: E402
+from gi.repository import Gdk, GdkPixbuf, Gtk  # noqa: E402
 
 from pixbuf_io import pixbuf_from_path
 from write import WriteError, backup_file, load_item_metadata, save_item_metadata, write_session
@@ -64,9 +64,6 @@ class CropRect:
         x = max(0, min(self.x, img_w - w))
         y = max(0, min(self.y, img_h - h))
         return CropRect(x, y, w, h)
-
-    def as_tuple(self) -> tuple[int, int, int, int]:
-        return self.x, self.y, self.w, self.h
 
 
 def aspect_ratio(aw: int, ah: int) -> float:
@@ -1142,12 +1139,6 @@ class CropWindow(Gtk.Window):
         if self._scale <= 0:
             return 0.0, 0.0
         return (dx - self._ox) / self._scale, (dy - self._oy) / self._scale
-
-    def _in_image_display(self, dx: float, dy: float) -> bool:
-        return (
-            self._ox <= dx <= self._ox + self._disp_w
-            and self._oy <= dy <= self._oy + self._disp_h
-        )
 
     # -- draw ---------------------------------------------------------------
 

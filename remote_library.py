@@ -858,6 +858,3 @@ class RemoteEagleLibrary(EagleLibrary):
 
     def import_inbox(self, *_args: Any, **_kwargs: Any) -> list:
         raise WriteError("Inbox import runs on the server host")
-
-    def import_path(self, *_args: Any, **_kwargs: Any) -> Any:
-        raise WriteError("File import runs on the server host")

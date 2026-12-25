@@ -174,14 +174,6 @@ class EditorSpec:
     groups: list[EditorGroup] = field(default_factory=list)
     other_groups: list[UnrecognizedGroup] = field(default_factory=list)
 
-    def has_any_rule(self) -> bool:
-        if self.other_groups:
-            return True
-        for g in self.groups:
-            if g.rules:
-                return True
-        return False
-
 
 def _str_list(value: Any) -> list[str]:
     if value is None:
