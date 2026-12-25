@@ -334,17 +334,23 @@ class EagleAPI:
             },
         }
 
-    def get(self, item_id: str, *, ensure: bool = False) -> dict[str, Any]:
+    def get(self, item_id: str, *, ensure: bool | None = None) -> dict[str, Any]:
         self._ensure_items([item_id])
         it = self.library.items_by_id.get(item_id)
         if it is None:
             return {"ok": False, "error": f"Unknown item: {item_id}"}
         data = _item_to_dict(it, library=self.library)
-        if ensure and self.library.is_remote:
+        should_ensure = (
+            bool(getattr(self.library, "is_s3", False)) if ensure is None else bool(ensure)
+        )
+        if should_ensure and self.library.is_remote:
             local = self.library.ensure_local_media(it)
             if local is not None:
                 data["local_path"] = str(local)
                 data["path"] = str(local)
+            thumb = self.library.ensure_local_thumb(it)
+            if thumb is not None:
+                data["thumb"] = str(thumb)
         return {"ok": True, "item": data}
 
     def ensure_path(self, item_id: str) -> dict[str, Any]:
@@ -1270,8 +1276,16 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("id")
     g.add_argument(
         "--ensure",
+        dest="ensure",
         action="store_true",
-        help="Materialize remote/B2 media into local LRU cache and return local path",
+        default=None,
+        help="Materialize remote/B2 media into local LRU cache (default on B2/S3)",
+    )
+    g.add_argument(
+        "--no-ensure",
+        dest="ensure",
+        action="store_false",
+        help="Skip downloading media on B2/S3 (metadata only)",
     )
 
     gp = sub.add_parser(
@@ -1481,7 +1495,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if result.get("ok") else 2
 
         if args.cmd == "get":
-            result = api.get(args.id, ensure=bool(getattr(args, "ensure", False)))
+            result = api.get(args.id, ensure=getattr(args, "ensure", None))
             _json_out(result, pretty=pretty)
             return 0 if result.get("ok") else 2
 

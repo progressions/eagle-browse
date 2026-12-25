@@ -598,9 +598,17 @@ class S3PeerLibraryTests(unittest.TestCase):
                 self.assertTrue(p_res["ok"])
                 self.assertTrue(Path(p_res["path"]).is_file())
 
-                g_res = api.get(iid, ensure=True)
-                self.assertTrue(g_res["ok"])
-                self.assertTrue(Path(g_res["item"]["local_path"]).is_file())
+                # Default get() on B2 auto-hydrates both path and thumb
+                g_default = api.get(iid)
+                self.assertTrue(g_default["ok"])
+                self.assertTrue(Path(g_default["item"]["path"]).is_file())
+                self.assertTrue(Path(g_default["item"]["local_path"]).is_file())
+                self.assertTrue(Path(g_default["item"]["thumb"]).is_file())
+
+                # --no-ensure returns metadata without local_path
+                g_meta = api.get(iid, ensure=False)
+                self.assertTrue(g_meta["ok"])
+                self.assertNotIn("local_path", g_meta["item"])
 
                 img2 = root / "direct_cli.png"
                 img2.write_bytes(_make_png(16, 16, (10, 20, 30)))

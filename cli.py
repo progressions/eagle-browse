@@ -369,8 +369,16 @@ environment:
     g.add_argument("id")
     g.add_argument(
         "--ensure",
+        dest="ensure",
         action="store_true",
-        help="Materialize remote/B2 media into local LRU cache and return local path",
+        default=None,
+        help="Materialize remote/B2 media into local LRU cache (default on B2/S3)",
+    )
+    g.add_argument(
+        "--no-ensure",
+        dest="ensure",
+        action="store_false",
+        help="Skip downloading media on B2/S3 (metadata only)",
     )
 
     gp = sub.add_parser(
@@ -657,7 +665,7 @@ def main(argv: list[str] | None = None) -> int:
             return out(result, _fmt_search)
 
         if args.cmd == "get":
-            return out(api.get(args.id, ensure=bool(getattr(args, "ensure", False))), _fmt_get)
+            return out(api.get(args.id, ensure=getattr(args, "ensure", None)), _fmt_get)
 
         if args.cmd == "path":
             result = api.ensure_path(args.id)
