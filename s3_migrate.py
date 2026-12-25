@@ -18,6 +18,7 @@ import gzip
 import json
 import os
 import secrets
+import signal
 import sys
 import tempfile
 import threading
@@ -60,6 +61,7 @@ class MigrateSummary:
     missing_media: int = 0
     errors: list[str] | None = None
     snapshot_key: str = ""
+    interrupted: bool = False
 
 
 def _resolve_s3_config(
@@ -108,6 +110,7 @@ def migrate_local_to_s3(
     dry_run: bool = False,
     progress: Any = None,
     client: S3Client | None = None,
+    stop_event: threading.Event | None = None,
 ) -> MigrateSummary:
     """Upload a local Eagle.cool library read-only into an S3 / Backblaze B2 bucket.
 
@@ -136,6 +139,8 @@ def migrate_local_to_s3(
 
     def _process_one(item: Item) -> dict[str, Any] | None:
         nonlocal done_count
+        if stop_event is not None and stop_event.is_set():
+            return None
         media_src = item.path if (item.path and item.path.is_file() and not item.preview_only) else None
         thumb_src = (
             item.thumb
@@ -240,6 +245,10 @@ def migrate_local_to_s3(
             except Exception as exc:  # noqa: BLE001
                 assert summary.errors is not None
                 summary.errors.append(f"{iid}: {exc}")
+
+    if stop_event is not None and stop_event.is_set():
+        summary.interrupted = True
+        return summary
 
     if dry_run:
         return summary
@@ -501,6 +510,19 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.cmd == "migrate":
         t0 = time.perf_counter()
+        stop_event = threading.Event()
+
+        def _on_stop(signum: int, _frame: Any) -> None:
+            if not stop_event.is_set():
+                stop_event.set()
+                print(
+                    f"  received signal {signum}; draining in-flight uploads for clean pause...",
+                    file=sys.stderr,
+                    flush=True,
+                )
+
+        signal.signal(signal.SIGTERM, _on_stop)
+        signal.signal(signal.SIGINT, _on_stop)
 
         def _prog(done: int, total: int) -> None:
             if not as_json:
@@ -520,10 +542,12 @@ def main(argv: list[str] | None = None) -> int:
             workers=args.workers,
             dry_run=bool(args.dry_run),
             progress=_prog,
+            stop_event=stop_event,
         )
         elapsed = round(time.perf_counter() - t0, 2)
         payload = {
-            "ok": not summary.errors,
+            "ok": not summary.errors and not summary.interrupted,
+            "interrupted": bool(summary.interrupted),
             "dry_run": bool(args.dry_run),
             "total_items": summary.total_items,
             "uploaded_media": summary.uploaded_media,
@@ -537,6 +561,8 @@ def main(argv: list[str] | None = None) -> int:
             "errors": (summary.errors or [])[:20],
         }
         _emit(payload)
+        if summary.interrupted:
+            return 75
         return 0 if payload["ok"] else 1
 
     if args.cmd == "verify":
