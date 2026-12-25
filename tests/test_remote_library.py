@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import tempfile
@@ -551,6 +553,25 @@ class RemoteLibraryRoundTripTest(unittest.TestCase):
                     parsed = json.loads(buf.getvalue())
                     self.assertTrue(parsed["ok"])
                     self.assertEqual(parsed["count"], 1)
+
+
+class ServerErrorLogTest(unittest.TestCase):
+    def _logged(self, exc: Exception) -> str:
+        server = EagleHTTPServer.__new__(EagleHTTPServer)
+        out = io.StringIO()
+        with contextlib.redirect_stderr(out):
+            try:
+                raise exc
+            except Exception:  # noqa: BLE001
+                server.handle_error(None, ("127.0.0.1", 1))
+        return out.getvalue()
+
+    def test_client_disconnects_are_not_logged(self) -> None:
+        self.assertEqual(self._logged(ConnectionResetError(104, "reset by peer")), "")
+        self.assertEqual(self._logged(BrokenPipeError()), "")
+
+    def test_other_errors_keep_their_traceback(self) -> None:
+        self.assertIn("ValueError: boom", self._logged(ValueError("boom")))
 
 
 if __name__ == "__main__":

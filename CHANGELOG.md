@@ -7,6 +7,10 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Fixed
+
+- `eagle-server` no longer logs a traceback each time a client drops its connection.
+
 ## [0.1.30] — 2026-12-24
 
 ### Changed
