@@ -1621,6 +1621,18 @@ class S3EagleLibrary(EagleLibrary):
         except S3PreconditionFailed:
             # Another peer compacted first; keep our state and re-read etag on next sync.
             return snap_key
+        except S3Error as exc:
+            # Backblaze B2's S3 API returns 501 NotImplemented for conditional PutObject
+            # headers (If-Match / If-None-Match). Snapshots are immutable and events are
+            # retained, so unconditional pointer update is lossless on B2.
+            if exc.status == 501 or exc.code == "NotImplemented":
+                new_etag = self.s3.put_bytes(
+                    self._latest_key(),
+                    latest_bytes,
+                    content_type="application/json",
+                )
+            else:
+                raise
 
         with self._lock:
             self._snapshot_key = snap_key
