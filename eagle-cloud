@@ -1,0 +1,13 @@
+#!/usr/bin/env python3
+"""Launcher for eagle-cloud when run from a source checkout."""
+
+from pathlib import Path
+import sys
+
+_ROOT = Path(__file__).resolve().parent
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+from s3_migrate import main  # noqa: E402
+
+raise SystemExit(main())

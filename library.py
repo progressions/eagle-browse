@@ -18,6 +18,7 @@ from config import (  # noqa: F401
     DEFAULT_LIBRARY_SPEC,
     inbox_path,
     is_remote_library_spec,
+    is_s3_library_spec,
     library_spec,
 )
 from write import canonicalize_tags
@@ -2081,7 +2082,7 @@ def open_library(
     cache_dir: Path | str | None = None,
     cache_bytes: int | None = None,
 ) -> EagleLibrary:
-    """Open either a local EagleLibrary or a RemoteEagleLibrary from *spec*.
+    """Open a local EagleLibrary, RemoteEagleLibrary, or S3EagleLibrary from *spec*.
 
     When *spec* is None, consults ``EAGLE_LIBRARY`` and ``config.toml``
     (via :func:`config.load_settings`).
@@ -2090,6 +2091,31 @@ def open_library(
 
     settings = load_settings()
     chosen: str | Path = spec if spec is not None else settings.library_spec
+    if is_s3_library_spec(chosen):
+        from s3_client import S3Config, parse_s3_uri
+        from s3_library import S3EagleLibrary
+
+        bucket, prefix = parse_s3_uri(str(chosen))
+        endpoint = settings.s3_endpoint or f"https://s3.{settings.s3_region}.backblazeb2.com"
+        s3_cfg = S3Config(
+            endpoint_url=endpoint,
+            bucket=bucket,
+            prefix=prefix,
+            region=settings.s3_region,
+            access_key=settings.s3_access_key or "",
+            secret_key=settings.s3_secret_key or "",
+            path_style=settings.s3_path_style,
+        )
+        return S3EagleLibrary(
+            s3_cfg,
+            cache_dir=cache_dir if cache_dir is not None else settings.s3_cache_dir,
+            cache_bytes=(
+                cache_bytes
+                if cache_bytes is not None
+                else settings.s3_cache_mb * 1024 * 1024
+            ),
+            thumb_cache_bytes=settings.s3_thumb_cache_mb * 1024 * 1024,
+        )
     if is_remote_library_spec(chosen):
         from remote_library import RemoteEagleLibrary
 

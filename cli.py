@@ -367,6 +367,35 @@ environment:
 
     g = sub.add_parser("get", parents=[shared], help="Show one item by id")
     g.add_argument("id")
+    g.add_argument(
+        "--ensure",
+        action="store_true",
+        help="Materialize remote/B2 media into local LRU cache and return local path",
+    )
+
+    gp = sub.add_parser(
+        "path",
+        parents=[shared],
+        help="Print a local filesystem path for an item (downloads from B2/remote if evicted)",
+    )
+    gp.add_argument("id")
+
+    imp = sub.add_parser(
+        "import",
+        parents=[shared],
+        help="Import a local media file directly into the library (local or B2/S3)",
+    )
+    imp.add_argument("file", help="Path to local image, video, or audio file")
+    imp.add_argument("--move", action="store_true", help="Delete source file after confirmed import")
+    imp.add_argument(
+        "--dup",
+        choices=("reuse", "skip", "new"),
+        default="reuse",
+        help="Duplicate policy (default: reuse)",
+    )
+    imp.add_argument("--tag", action="append", default=[], dest="tags", help="Tag to attach")
+    imp.add_argument("--tags", default="", dest="tags_csv", help="Comma-separated tags")
+    imp.add_argument("--folder", action="append", default=[], dest="folders", help="Folder/category")
 
     t = sub.add_parser("tag", parents=[shared], help="Add or remove tags")
     t.add_argument("action", choices=("add", "remove"))
@@ -628,7 +657,34 @@ def main(argv: list[str] | None = None) -> int:
             return out(result, _fmt_search)
 
         if args.cmd == "get":
-            return out(api.get(args.id), _fmt_get)
+            return out(api.get(args.id, ensure=bool(getattr(args, "ensure", False))), _fmt_get)
+
+        if args.cmd == "path":
+            result = api.ensure_path(args.id)
+            if as_json:
+                _emit_json(result, compact=compact)
+            elif result.get("ok"):
+                print(result["path"])
+            else:
+                _err(result.get("error") or "not found")
+            return 0 if result.get("ok") else 2
+
+        if args.cmd == "import":
+            tags = list(args.tags) + _split_csv(args.tags_csv)
+            result = api.import_file(
+                args.file,
+                move_source=bool(args.move),
+                dup_policy=args.dup,
+                tags=tags or None,
+                folders=list(args.folders) or None,
+            )
+            if as_json:
+                _emit_json(result, compact=compact)
+            elif result.get("ok"):
+                print(f"ok · imported {result.get('id')}")
+            else:
+                _err(result.get("error") or "import failed")
+            return 0 if result.get("ok") else 2
 
         if args.cmd == "tag":
             ids = _split_csv(args.ids)

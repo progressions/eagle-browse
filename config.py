@@ -8,14 +8,26 @@ Search order (later files overlay earlier ones):
 
 Keys (paths relative to the file that defined them, unless absolute):
 
-  inbox             intake folder the watcher consumes
-  library           ``*.library`` directory OR ``http(s)://host:port`` remote server URL
-  remote_token      optional Bearer token for remote library server
-  remote_cache_dir  local disk cache directory for remote thumbs/media
-  remote_cache_mb   max disk cache size in MiB (default: 2048)
+  inbox              intake folder the watcher consumes
+  library            ``*.library`` directory, ``http(s)://host:port`` remote server,
+                     or ``s3://bucket/prefix`` / ``b2://bucket/prefix`` cloud bucket
+  remote_token       optional Bearer token for remote library server
+  remote_cache_dir   local disk cache directory for remote thumbs/media
+  remote_cache_mb    max disk cache size in MiB (default: 2048)
+  s3_endpoint        S3-compatible endpoint URL (e.g. ``https://s3.us-west-004.backblazeb2.com``)
+  s3_region          S3 region (default: ``us-west-004``)
+  s3_access_key      S3/B2 application key ID
+  s3_secret_key      S3/B2 application key secret
+  s3_path_style      use path-style URLs (default: true)
+  s3_cache_dir       local cache directory for S3/B2 catalog, thumbs, and media
+  s3_cache_mb        max local originals LRU cache size in MiB (default: 10240)
+  s3_thumb_cache_mb  max local thumbnails LRU cache size in MiB (default: 2048)
 
 Environment overrides (highest priority): ``EAGLE_INBOX``, ``EAGLE_LIBRARY``,
-``EAGLE_REMOTE_TOKEN``, ``EAGLE_REMOTE_CACHE_DIR``, ``EAGLE_REMOTE_CACHE_MB``.
+``EAGLE_REMOTE_TOKEN``, ``EAGLE_REMOTE_CACHE_DIR``, ``EAGLE_REMOTE_CACHE_MB``,
+``EAGLE_S3_ENDPOINT``, ``EAGLE_S3_REGION``, ``EAGLE_S3_ACCESS_KEY``,
+``EAGLE_S3_SECRET_KEY``, ``EAGLE_S3_PATH_STYLE``, ``EAGLE_S3_CACHE_DIR``,
+``EAGLE_S3_CACHE_MB``, ``EAGLE_S3_THUMB_CACHE_MB``.
 """
 
 from __future__ import annotations
@@ -36,6 +48,9 @@ _BOOTSTRAP_LIBRARY = _BOOTSTRAP_VAULT / "Eunbi.library"
 
 DEFAULT_SERVER_PORT = 41596
 DEFAULT_REMOTE_CACHE_MB = 2048
+DEFAULT_S3_REGION = "us-west-004"
+DEFAULT_S3_CACHE_MB = 10240
+DEFAULT_S3_THUMB_CACHE_MB = 2048
 
 
 def is_remote_library_spec(value: str | Path | None) -> bool:
@@ -44,6 +59,14 @@ def is_remote_library_spec(value: str | Path | None) -> bool:
         return False
     text = str(value).strip().lower()
     return text.startswith("http://") or text.startswith("https://")
+
+
+def is_s3_library_spec(value: str | Path | None) -> bool:
+    """True when *value* points at an S3/B2 cloud library (``s3://`` or ``b2://``)."""
+    if value is None:
+        return False
+    text = str(value).strip().lower()
+    return text.startswith("s3://") or text.startswith("b2://")
 
 
 @dataclass(frozen=True)
@@ -56,6 +79,14 @@ class Settings:
     remote_token: str | None = None
     remote_cache_dir: Path | None = None
     remote_cache_mb: int = DEFAULT_REMOTE_CACHE_MB
+    s3_endpoint: str | None = None
+    s3_region: str = DEFAULT_S3_REGION
+    s3_access_key: str | None = None
+    s3_secret_key: str | None = None
+    s3_path_style: bool = True
+    s3_cache_dir: Path | None = None
+    s3_cache_mb: int = DEFAULT_S3_CACHE_MB
+    s3_thumb_cache_mb: int = DEFAULT_S3_THUMB_CACHE_MB
 
     @property
     def library_spec(self) -> str | Path:
@@ -98,7 +129,7 @@ def _resolve(value: str, origin: Path) -> Path:
 def _candidate_files() -> list[Path]:
     files: list[Path] = []
     env_lib = os.environ.get("EAGLE_LIBRARY")
-    if env_lib and not is_remote_library_spec(env_lib):
+    if env_lib and not is_remote_library_spec(env_lib) and not is_s3_library_spec(env_lib):
         lib_hint = Path(env_lib).expanduser()
         files.append(lib_hint.parent / "eagle-browse.toml")
     elif not env_lib:
@@ -110,6 +141,18 @@ def _candidate_files() -> list[Path]:
     return files
 
 
+def _as_bool(value: object) -> bool | None:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        v = value.strip().lower()
+        if v in ("1", "true", "yes", "on"):
+            return True
+        if v in ("0", "false", "no", "off"):
+            return False
+    return None
+
+
 def load_settings() -> Settings:
     inbox_val: str | None = None
     inbox_origin: Path | None = None
@@ -119,6 +162,15 @@ def load_settings() -> Settings:
     remote_cache_dir_val: str | None = None
     remote_cache_dir_origin: Path | None = None
     remote_cache_mb_val: int = DEFAULT_REMOTE_CACHE_MB
+    s3_endpoint_val: str | None = None
+    s3_region_val: str = DEFAULT_S3_REGION
+    s3_access_key_val: str | None = None
+    s3_secret_key_val: str | None = None
+    s3_path_style_val: bool = True
+    s3_cache_dir_val: str | None = None
+    s3_cache_dir_origin: Path | None = None
+    s3_cache_mb_val: int = DEFAULT_S3_CACHE_MB
+    s3_thumb_cache_mb_val: int = DEFAULT_S3_THUMB_CACHE_MB
     used: list[Path] = []
     subfolders = False
 
@@ -139,6 +191,22 @@ def load_settings() -> Settings:
             remote_cache_dir_val, remote_cache_dir_origin = v, path
         if (mb := _as_int(data.get("remote_cache_mb"))) is not None and mb > 0:
             remote_cache_mb_val = mb
+        if (v := _as_str(data.get("s3_endpoint"))) is not None:
+            s3_endpoint_val = v
+        if (v := _as_str(data.get("s3_region"))) is not None:
+            s3_region_val = v
+        if (v := _as_str(data.get("s3_access_key"))) is not None:
+            s3_access_key_val = v
+        if (v := _as_str(data.get("s3_secret_key"))) is not None:
+            s3_secret_key_val = v
+        if (b := _as_bool(data.get("s3_path_style"))) is not None:
+            s3_path_style_val = b
+        if (v := _as_str(data.get("s3_cache_dir"))) is not None:
+            s3_cache_dir_val, s3_cache_dir_origin = v, path
+        if (mb := _as_int(data.get("s3_cache_mb"))) is not None and mb > 0:
+            s3_cache_mb_val = mb
+        if (mb := _as_int(data.get("s3_thumb_cache_mb"))) is not None and mb > 0:
+            s3_thumb_cache_mb_val = mb
 
     env_inbox = os.environ.get("EAGLE_INBOX")
     if env_inbox:
@@ -151,13 +219,13 @@ def load_settings() -> Settings:
     library_url: str | None = None
     env_library = (os.environ.get("EAGLE_LIBRARY") or "").strip()
     if env_library:
-        if is_remote_library_spec(env_library):
+        if is_remote_library_spec(env_library) or is_s3_library_spec(env_library):
             library_url = env_library.rstrip("/")
             library = _BOOTSTRAP_LIBRARY
         else:
             library = Path(env_library).expanduser()
     elif library_val and library_origin is not None:
-        if is_remote_library_spec(library_val):
+        if is_remote_library_spec(library_val) or is_s3_library_spec(library_val):
             library_url = library_val.rstrip("/")
             library = _BOOTSTRAP_LIBRARY
         else:
@@ -182,6 +250,31 @@ def load_settings() -> Settings:
     else:
         remote_cache_mb = remote_cache_mb_val
 
+    s3_endpoint = (os.environ.get("EAGLE_S3_ENDPOINT") or "").strip() or s3_endpoint_val
+    s3_region = (os.environ.get("EAGLE_S3_REGION") or "").strip() or s3_region_val
+    s3_access_key = (os.environ.get("EAGLE_S3_ACCESS_KEY") or "").strip() or s3_access_key_val
+    s3_secret_key = (os.environ.get("EAGLE_S3_SECRET_KEY") or "").strip() or s3_secret_key_val
+    env_path_style = _as_bool(os.environ.get("EAGLE_S3_PATH_STYLE"))
+    s3_path_style = env_path_style if env_path_style is not None else s3_path_style_val
+
+    env_s3_cache_dir = (os.environ.get("EAGLE_S3_CACHE_DIR") or "").strip()
+    if env_s3_cache_dir:
+        s3_cache_dir: Path | None = Path(env_s3_cache_dir).expanduser()
+    elif s3_cache_dir_val and s3_cache_dir_origin is not None:
+        s3_cache_dir = _resolve(s3_cache_dir_val, s3_cache_dir_origin)
+    else:
+        s3_cache_dir = None
+
+    env_s3_cache_mb = _as_int(os.environ.get("EAGLE_S3_CACHE_MB"))
+    s3_cache_mb = env_s3_cache_mb if (env_s3_cache_mb is not None and env_s3_cache_mb > 0) else s3_cache_mb_val
+
+    env_s3_thumb_mb = _as_int(os.environ.get("EAGLE_S3_THUMB_CACHE_MB"))
+    s3_thumb_cache_mb = (
+        env_s3_thumb_mb
+        if (env_s3_thumb_mb is not None and env_s3_thumb_mb > 0)
+        else s3_thumb_cache_mb_val
+    )
+
     return Settings(
         inbox=inbox.expanduser(),
         library=library.expanduser(),
@@ -191,6 +284,14 @@ def load_settings() -> Settings:
         remote_token=remote_token,
         remote_cache_dir=remote_cache_dir,
         remote_cache_mb=remote_cache_mb,
+        s3_endpoint=s3_endpoint,
+        s3_region=s3_region,
+        s3_access_key=s3_access_key,
+        s3_secret_key=s3_secret_key,
+        s3_path_style=s3_path_style,
+        s3_cache_dir=s3_cache_dir,
+        s3_cache_mb=s3_cache_mb,
+        s3_thumb_cache_mb=s3_thumb_cache_mb,
     )
 
 

@@ -16,6 +16,7 @@ eagle-browse = "app:main"
 eagle-api = "cli:main"
 eagle-inbox-watch = "inbox_watch:main"
 eagle-server = "server:main"
+eagle-cloud = "s3_migrate:main"
 
 [tool.setuptools]
 py-modules = [
@@ -41,6 +42,9 @@ py-modules = [
   "remote_library",
   "remote_protocol",
   "resources",
+  "s3_client",
+  "s3_library",
+  "s3_migrate",
   "server",
   "sets",
   "smart_folder_editor",

@@ -68,6 +68,6 @@ package() {
     "$pkgdir/usr/lib/systemd/user/eagle-server.service"
   install -Dm644 config.toml.example \
     "$pkgdir/usr/share/doc/eagle-browse/config.toml.example"
-  install -Dm644 docs/API.md docs/SMART_FOLDERS.md \
+  install -Dm644 docs/API.md docs/SMART_FOLDERS.md docs/B2_BACKEND.md \
     -t "$pkgdir/usr/share/doc/eagle-browse"
 }

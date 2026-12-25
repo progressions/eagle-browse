@@ -44,7 +44,8 @@ from import_media import (  # noqa: E402
     reimport_existing,
     unpack_zip_to_inbox,
 )
-from library import DEFAULT_LIBRARY, EagleLibrary  # noqa: E402
+from library import DEFAULT_LIBRARY, DEFAULT_LIBRARY_SPEC, EagleLibrary, open_library  # noqa: E402
+from config import is_s3_library_spec  # noqa: E402
 from write import WriteError, announce_inbox_dups, write_session  # noqa: E402
 
 LOG = logging.getLogger("eagle-inbox-watch")
@@ -220,6 +221,16 @@ def process_ready(
     if not ready:
         return 0, 0, 0
 
+    if getattr(library, "is_s3", False):
+        return _process_ready_s3(
+            library,
+            ready,
+            dup_policy=dup_policy,
+            notify=notify,
+            sound=sound,
+            inbox_root=inbox_root,
+        )
+
     unique, dups = classify_inbox_files(ready, library.items)
     LOG.info(
         "batch: %d ready · %d unique · %d duplicate",
@@ -367,9 +378,98 @@ def process_ready(
     return new_n, reused_n, fail_n
 
 
+def _process_ready_s3(
+    library: EagleLibrary,
+    ready: list[Path],
+    *,
+    dup_policy: str,
+    notify: bool,
+    sound: bool,
+    inbox_root: Path | None = None,
+) -> tuple[int, int, int]:
+    """Import ready files directly into an S3 / Backblaze B2 library from any host."""
+    t0 = time.perf_counter()
+    new_n = 0
+    reused_n = 0
+    fail_n = 0
+    gui_up = gui_is_running()
+
+    # Catch up recent events so duplicate check sees items imported by peer hosts
+    try:
+        library.refresh_changed_items()
+    except Exception as exc:  # noqa: BLE001
+        LOG.warning("pre-import B2 sync warning: %s", exc)
+
+    for f in ready:
+        before_ids = set(library.items_by_id.keys())
+        if dup_policy == "queue":
+            # Check duplicate first so we can move it to .dup-queue
+            from import_media import file_content_hash
+
+            try:
+                sz = f.stat().st_size
+                h = file_content_hash(f)
+            except OSError:
+                fail_n += 1
+                continue
+            dup = library.find_duplicate_by_hash(sz, h)  # type: ignore[attr-defined]
+            if dup is not None:
+                dest = _queue_dup(f, f.parent)
+                if dest:
+                    LOG.info("queued duplicate %s → %s", f.name, dest)
+                else:
+                    fail_n += 1
+                continue
+            effective_policy = "new"
+        else:
+            effective_policy = dup_policy
+
+        r = library.import_path(  # type: ignore[attr-defined]
+            f,
+            inbox_root=inbox_root,
+            move_source=True,
+            dup_policy=effective_policy,
+            check_complete=False,  # already validated by _stable_ready
+        )
+        if r.ok:
+            if r.item_id and r.item_id in before_ids:
+                reused_n += 1
+                LOG.info("reused %s → existing %s (B2)", f.name, r.item_id)
+            else:
+                new_n += 1
+                LOG.info("imported new %s → %s (B2)", f.name, r.item_id)
+        elif r.skipped and r.error and str(r.error).startswith("not-ready:"):
+            LOG.info("defer %s: %s", f.name, r.error)
+        elif r.skipped and dup_policy == "skip":
+            LOG.info("skipped duplicate %s (%s)", f.name, r.error)
+        else:
+            fail_n += 1
+            LOG.warning("B2 import failed %s: %s", f.name, r.error)
+
+    elapsed = time.perf_counter() - t0
+    LOG.info(
+        "B2 batch done in %.2fs · %d new · %d reused · %d failed",
+        elapsed,
+        new_n,
+        reused_n,
+        fail_n,
+    )
+    total_ok = new_n + reused_n
+    if total_ok and notify and not gui_up:
+        parts = []
+        if new_n:
+            parts.append(f"{new_n} new")
+        if reused_n:
+            parts.append(f"{reused_n} existing")
+        _notify("Eagle inbox", " · ".join(parts) or f"{total_ok} imported")
+    if total_ok and sound and not gui_up:
+        play_sound("notification", once=True)
+    return new_n, reused_n, fail_n
+
+
 def run_loop(
     *,
-    library_path: Path,
+    library_path: Path | str,
     inbox: Path,
     interval: float,
     once: bool,
@@ -377,16 +477,20 @@ def run_loop(
     notify: bool,
     sound: bool,
 ) -> int:
-    if not library_path.is_dir():
+    is_s3 = is_s3_library_spec(library_path)
+    if not is_s3 and not Path(library_path).is_dir():
         LOG.error("library not found: %s", library_path)
         return 1
     if not inbox.is_dir():
         LOG.error("inbox not found: %s", inbox)
         return 1
 
-    from eagle_catalog import catalog_enabled
+    if is_s3:
+        library = open_library(str(library_path))
+    else:
+        from eagle_catalog import catalog_enabled
 
-    library = EagleLibrary(library_path, use_catalog=catalog_enabled())
+        library = EagleLibrary(Path(library_path), use_catalog=catalog_enabled())
     LOG.info("loading library %s …", library_path)
     library.load(optimistic=not once)
     LOG.info("library ready · %d items · inbox %s · dup=%s", len(library.items), inbox, dup_policy)
@@ -432,8 +536,8 @@ def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Headless Eagle.cool inbox importer")
     p.add_argument(
         "--library",
-        default=str(DEFAULT_LIBRARY),
-        help="Path to .library directory",
+        default=str(DEFAULT_LIBRARY_SPEC),
+        help="Path to .library directory or s3:// / b2:// bucket URI",
     )
     p.add_argument(
         "--inbox",
@@ -459,8 +563,13 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
 
     _setup_logging(verbose=args.verbose)
+    lib_target: Path | str = (
+        str(args.library)
+        if is_s3_library_spec(args.library)
+        else Path(args.library).expanduser()
+    )
     return run_loop(
-        library_path=Path(args.library).expanduser(),
+        library_path=lib_target,
         inbox=Path(args.inbox).expanduser(),
         interval=args.interval,
         once=args.once,

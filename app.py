@@ -48,6 +48,7 @@ from config import (  # noqa: E402
     DEFAULT_LIBRARY_SPEC,
     inbox_path,
     is_remote_library_spec,
+    is_s3_library_spec,
 )
 from pixbuf_io import pixbuf_from_path as _pixbuf_from_path  # noqa: E402
 from library import (  # noqa: E402
@@ -7776,7 +7777,9 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         """
         if self._shutdown.is_set():
             return
-        if getattr(self.library, "is_remote", False):
+        if getattr(self.library, "is_remote", False) and not getattr(
+            self.library, "supports_import", False
+        ):
             if manual:
                 self._toast("Inbox import runs on the server host")
             return
@@ -7828,67 +7831,39 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
                     deferred_names.append(f.name)
 
             results = []
-            unique: list[Path] = []
-            dups = []
-            try:
-                unique, dups = classify_inbox_files(ready, self.library.items)
-            except Exception:  # noqa: BLE001
-                # Fall back to treating everything as unique
-                unique, dups = ready, []
-
-            # 1) Unique files → import immediately
-            try:
-                if unique:
-                    with write_session(self.library.root):
-                        for f in unique:
-                            if self._shutdown.is_set():
-                                break
-                            results.append(
-                                import_file(
-                                    self.library.root,
-                                    f,
-                                    move_source=True,
-                                    hold_lock=True,
-                                    force_new=True,
-                                )
-                            )
-            except WriteError as exc:
-                err = str(exc)
-
-                def fail() -> bool:
-                    self._inbox_importing = False
-                    self._toast(f"Import locked: {err}")
-                    return False
-
-                self._ui_idle(fail)
-                return
-
-            # 2) Duplicates → interactive review on the UI thread.
-            # On shutdown, leave remaining dups in the inbox (#525).
-            if dups and not self._shutdown.is_set():
-                decisions = self._review_duplicates_blocking(dups)
+            if getattr(self.library, "is_s3", False):
+                for f in ready:
+                    if self._shutdown.is_set():
+                        break
+                    results.append(
+                        self.library.import_path(  # type: ignore[attr-defined]
+                            f,
+                            inbox_root=inbox,
+                            move_source=True,
+                            dup_policy="reuse",
+                            check_complete=False,
+                        )
+                    )
+            else:
+                unique: list[Path] = []
+                dups = []
                 try:
-                    with write_session(self.library.root):
-                        for match, action in decisions:
-                            if self._shutdown.is_set():
-                                break
-                            if action == "skip":
-                                continue
-                            if action == "reuse":
-                                results.append(
-                                    reimport_existing(
-                                        self.library.root,
-                                        match.existing_id,
-                                        source=match.source,
-                                        move_source=True,
-                                        hold_lock=True,
-                                    )
-                                )
-                            elif action == "new":
+                    unique, dups = classify_inbox_files(ready, self.library.items)
+                except Exception:  # noqa: BLE001
+                    # Fall back to treating everything as unique
+                    unique, dups = ready, []
+
+                # 1) Unique files → import immediately
+                try:
+                    if unique:
+                        with write_session(self.library.root):
+                            for f in unique:
+                                if self._shutdown.is_set():
+                                    break
                                 results.append(
                                     import_file(
                                         self.library.root,
-                                        match.source,
+                                        f,
                                         move_source=True,
                                         hold_lock=True,
                                         force_new=True,
@@ -7897,13 +7872,55 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
                 except WriteError as exc:
                     err = str(exc)
 
-                    def fail2() -> bool:
+                    def fail() -> bool:
                         self._inbox_importing = False
                         self._toast(f"Import locked: {err}")
                         return False
 
-                    self._ui_idle(fail2)
+                    self._ui_idle(fail)
                     return
+
+                # 2) Duplicates → interactive review on the UI thread.
+                # On shutdown, leave remaining dups in the inbox (#525).
+                if dups and not self._shutdown.is_set():
+                    decisions = self._review_duplicates_blocking(dups)
+                    try:
+                        with write_session(self.library.root):
+                            for match, action in decisions:
+                                if self._shutdown.is_set():
+                                    break
+                                if action == "skip":
+                                    continue
+                                if action == "reuse":
+                                    results.append(
+                                        reimport_existing(
+                                            self.library.root,
+                                            match.existing_id,
+                                            source=match.source,
+                                            move_source=True,
+                                            hold_lock=True,
+                                        )
+                                    )
+                                elif action == "new":
+                                    results.append(
+                                        import_file(
+                                            self.library.root,
+                                            match.source,
+                                            move_source=True,
+                                            hold_lock=True,
+                                            force_new=True,
+                                        )
+                                    )
+                    except WriteError as exc:
+                        err = str(exc)
+
+                        def fail2() -> bool:
+                            self._inbox_importing = False
+                            self._toast(f"Import locked: {err}")
+                            return False
+
+                        self._ui_idle(fail2)
+                        return
 
             ok = sum(1 for r in results if getattr(r, "ok", False))
             reused = sum(
@@ -10684,7 +10701,9 @@ class EagleBrowseApp(Adw.Application):
         super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.FLAGS_NONE)
         self.library_spec = library_spec
         self.library_path = (
-            Path(library_spec) if not is_remote_library_spec(library_spec) else Path(str(library_spec))
+            Path(library_spec)
+            if not (is_remote_library_spec(library_spec) or is_s3_library_spec(library_spec))
+            else Path(str(library_spec))
         )
         self.library = library if library is not None else open_library(library_spec)
         self._preloaded = preloaded
@@ -10742,13 +10761,13 @@ def main(argv: list[str] | None = None) -> int:
         "library",
         nargs="?",
         default=os.environ.get("EAGLE_LIBRARY") or str(DEFAULT_LIBRARY_SPEC),
-        help=f"Path to .library directory or remote http(s):// server URL (default: {DEFAULT_LIBRARY_SPEC})",
+        help=f"Path to .library directory, http(s):// server URL, or s3:///b2:// bucket URI (default: {DEFAULT_LIBRARY_SPEC})",
     )
     args = parser.parse_args(argv)
 
     target: str | Path = (
         args.library.strip()
-        if is_remote_library_spec(args.library)
+        if (is_remote_library_spec(args.library) or is_s3_library_spec(args.library))
         else Path(args.library).expanduser()
     )
     library = open_library(target)

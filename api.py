@@ -46,10 +46,13 @@ def _item_to_dict(it: Item, *, library: EagleLibrary | None = None) -> dict[str,
         for fid in it.folders:
             folder_names.append(library.folder_paths.get(fid, fid))
     marks: dict[str, float] = {}
-    if it.is_video and not it.is_remote:
-        from video_trim import load_marks
+    if it.is_video:
+        if library is not None and hasattr(library, "item_marks"):
+            marks = library.item_marks(it.id)
+        elif not it.is_remote:
+            from video_trim import load_marks
 
-        marks = load_marks(it)
+            marks = load_marks(it)
     return {
         "id": it.id,
         "name": it.name,
@@ -331,12 +334,113 @@ class EagleAPI:
             },
         }
 
-    def get(self, item_id: str) -> dict[str, Any]:
+    def get(self, item_id: str, *, ensure: bool = False) -> dict[str, Any]:
         self._ensure_items([item_id])
         it = self.library.items_by_id.get(item_id)
         if it is None:
             return {"ok": False, "error": f"Unknown item: {item_id}"}
-        return {"ok": True, "item": _item_to_dict(it, library=self.library)}
+        data = _item_to_dict(it, library=self.library)
+        if ensure and self.library.is_remote:
+            local = self.library.ensure_local_media(it)
+            if local is not None:
+                data["local_path"] = str(local)
+                data["path"] = str(local)
+        return {"ok": True, "item": data}
+
+    def ensure_path(self, item_id: str) -> dict[str, Any]:
+        """Return a real local filesystem path for *item_id*, hydrating from B2/remote if needed."""
+        self._ensure_items([item_id])
+        it = self.library.items_by_id.get(item_id)
+        if it is None:
+            return {"ok": False, "error": f"Unknown item: {item_id}"}
+        if self.library.is_remote:
+            local = self.library.ensure_local_media(it)
+            if local is None:
+                return {"ok": False, "error": f"Media unavailable for {item_id}"}
+            return {"ok": True, "id": it.id, "path": str(local)}
+        if not it.has_media:
+            return {"ok": False, "error": f"Media unavailable for {item_id}"}
+        return {"ok": True, "id": it.id, "path": str(it.path)}
+
+    def import_file(
+        self,
+        source: str | Path,
+        *,
+        move_source: bool = False,
+        dup_policy: str = "reuse",
+        tags: list[str] | None = None,
+        folders: list[str] | None = None,
+    ) -> dict[str, Any]:
+        """Import a local media file into the configured library (local or B2/S3)."""
+        src = Path(source).expanduser()
+        if not src.is_file():
+            return {"ok": False, "error": f"File not found: {src}"}
+        self._ensure_loaded()
+        folder_ids: list[str] = []
+        for fspec in folders or []:
+            fid = self.resolve_folder(fspec)
+            if fid is None:
+                return {"ok": False, "error": f"Unknown folder: {fspec}"}
+            folder_ids.append(fid)
+
+        if getattr(self.library, "is_s3", False):
+            res = self.library.import_path(  # type: ignore[attr-defined]
+                src,
+                move_source=move_source,
+                dup_policy=dup_policy,
+                tags=tags,
+                folders=folder_ids or None,
+            )
+            if not res.ok:
+                return {
+                    "ok": False,
+                    "error": res.error or "import failed",
+                    "skipped": bool(res.skipped),
+                    "id": res.item_id,
+                }
+            it = self.library.items_by_id.get(res.item_id or "")
+            return {
+                "ok": True,
+                "id": res.item_id,
+                "item": _item_to_dict(it, library=self.library) if it else None,
+            }
+
+        if self.library.is_remote:
+            return {
+                "ok": False,
+                "error": "Direct import is supported on local and B2/S3 libraries only",
+            }
+
+        from import_media import import_file as _local_import_file
+        from write import write_session
+
+        with write_session(self.library.root):
+            res = _local_import_file(
+                self.library.root,
+                src,
+                move_source=move_source,
+                hold_lock=True,
+                force_new=(dup_policy == "new"),
+            )
+        if not res.ok or not res.item_id:
+            return {
+                "ok": False,
+                "error": res.error or "import failed",
+                "skipped": bool(res.skipped),
+                "id": res.item_id,
+            }
+        it = self.library.ingest_imported(res.item_id)
+        if it is not None and (tags or folder_ids):
+            it = self.library.update_item(
+                it.id,
+                add_tags=tags or None,
+                add_folders=folder_ids or None,
+            )
+        return {
+            "ok": True,
+            "id": res.item_id,
+            "item": _item_to_dict(it, library=self.library) if it else None,
+        }
 
     # ── Mutate items ──────────────────────────────────────────────────
 
@@ -630,6 +734,26 @@ class EagleAPI:
         clear: bool = False,
     ) -> dict[str, Any]:
         """Set or clear video in/out marks on the item sidecar."""
+        if getattr(self.library, "is_s3", False):
+            iid = (item_id or "").strip()
+            if not iid:
+                return {"ok": False, "error": "item id required"}
+            self._ensure_items([iid])
+            item = self.library.items_by_id.get(iid)
+            if item is None:
+                return {"ok": False, "error": f"Unknown item id: {iid}"}
+            if not item.is_video:
+                return {"ok": False, "error": "Marks only work on videos"}
+            if not clear and start is _UNSET and end is _UNSET:
+                marks = self.library.item_marks(iid)  # type: ignore[attr-defined]
+            else:
+                kwargs: dict[str, Any] = {"clear": clear}
+                if start is not _UNSET:
+                    kwargs["start"] = start
+                if end is not _UNSET:
+                    kwargs["end"] = end
+                marks = self.library.set_item_marks(iid, **kwargs)  # type: ignore[attr-defined]
+            return {"ok": True, "id": iid, "in": marks.get("in"), "out": marks.get("out")}
         if self.library.is_remote:
             return {
                 "ok": False,
@@ -1144,6 +1268,35 @@ def build_parser() -> argparse.ArgumentParser:
 
     g = sub.add_parser("get", parents=[shared], help="Get one item by id")
     g.add_argument("id")
+    g.add_argument(
+        "--ensure",
+        action="store_true",
+        help="Materialize remote/B2 media into local LRU cache and return local path",
+    )
+
+    gp = sub.add_parser(
+        "path",
+        parents=[shared],
+        help="Print a local filesystem path for an item (downloads from B2/remote if cached out)",
+    )
+    gp.add_argument("id")
+
+    imp = sub.add_parser(
+        "import",
+        parents=[shared],
+        help="Import a local media file directly into the library (local or B2/S3)",
+    )
+    imp.add_argument("file", help="Path to local image, video, or audio file")
+    imp.add_argument("--move", action="store_true", help="Delete source file after confirmed import")
+    imp.add_argument(
+        "--dup",
+        choices=("reuse", "skip", "new"),
+        default="reuse",
+        help="Duplicate policy (default: reuse)",
+    )
+    imp.add_argument("--tag", action="append", default=[], dest="tags", help="Tag to attach")
+    imp.add_argument("--tags", default="", dest="tags_csv", help="Comma-separated tags")
+    imp.add_argument("--folder", action="append", default=[], dest="folders", help="Folder/category")
 
     t = sub.add_parser("tag", parents=[shared], help="Add/remove tags")
     t.add_argument("action", choices=("add", "remove"))
@@ -1328,7 +1481,24 @@ def main(argv: list[str] | None = None) -> int:
             return 0 if result.get("ok") else 2
 
         if args.cmd == "get":
-            result = api.get(args.id)
+            result = api.get(args.id, ensure=bool(getattr(args, "ensure", False)))
+            _json_out(result, pretty=pretty)
+            return 0 if result.get("ok") else 2
+
+        if args.cmd == "path":
+            result = api.ensure_path(args.id)
+            _json_out(result, pretty=pretty)
+            return 0 if result.get("ok") else 2
+
+        if args.cmd == "import":
+            tags = list(args.tags) + _split_csv(args.tags_csv)
+            result = api.import_file(
+                args.file,
+                move_source=bool(args.move),
+                dup_policy=args.dup,
+                tags=tags or None,
+                folders=list(args.folders) or None,
+            )
             _json_out(result, pretty=pretty)
             return 0 if result.get("ok") else 2
 
