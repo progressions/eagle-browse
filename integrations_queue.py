@@ -11,18 +11,14 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any
 
-from upscale_queue import (  # noqa: F401 — re-export for callers
-    STATUS_ALREADY,
+from upscale_queue import (
     STATUS_FILE_MISSING,
     STATUS_HTTP_ERROR,
     STATUS_OFFLINE,
     STATUS_OK,
     STATUS_UNSUPPORTED,
     TAG_SOFIE,
-    UpscaleResult,
-    already_reason,
     candidate_bases,
-    post_upscale,
 )
 
 TIMEOUT_S = 5.0

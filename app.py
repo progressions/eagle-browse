@@ -45,7 +45,6 @@ from filters import (  # noqa: E402
     rating_chip_label,
 )
 from config import (  # noqa: E402
-    DEFAULT_LIBRARY,
     DEFAULT_LIBRARY_SPEC,
     inbox_path,
     is_remote_library_spec,
@@ -3313,16 +3312,6 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
             return scope
         return "all"
 
-    def toggle_left_sidebar(self) -> None:
-        self._left_sidebar_open = not self._left_sidebar_open
-        self.left_sidebar.set_visible(self._left_sidebar_open)
-        self._schedule_column_sync()
-
-    def toggle_right_sidebar(self) -> None:
-        self._right_sidebar_open = not self._right_sidebar_open
-        self.inspector_sidebar.set_visible(self._right_sidebar_open)
-        self._schedule_column_sync()
-
     def _grid_scroll_value(self) -> float:
         adj = self.grid_scroll.get_vadjustment()
         return float(adj.get_value()) if adj is not None else 0.0
@@ -4340,11 +4329,6 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
                 for member in self.library.items_in_set(tag):
                     targets.setdefault(member.id, member)
         return list(targets.values())
-
-    def _id_at_index(self, idx: int) -> str | None:
-        if idx < 0 or idx >= len(self._items):
-            return None
-        return self._items[idx].id
 
     def _select_index(
         self,

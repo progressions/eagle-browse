@@ -104,44 +104,6 @@ class ViewFilters:
             or self.rating is not None
         )
 
-    def summary_parts(self) -> list[str]:
-        parts: list[str] = []
-        for t in sorted(self.tags_include):
-            parts.append(f"+tag:{t}")
-        for t in sorted(self.tags_exclude):
-            parts.append(f"-tag:{t}")
-        for f in sorted(self.folders_include):
-            parts.append(f"+folder:{f}")
-        for f in sorted(self.folders_exclude):
-            parts.append(f"-folder:{f}")
-        for t in sorted(self.types_include):
-            parts.append(f"+type:{t}")
-        for t in sorted(self.types_exclude):
-            parts.append(f"-type:{t}")
-        if self.width_min is not None:
-            parts.append(f"w≥{self.width_min}")
-        if self.width_max is not None:
-            parts.append(f"w≤{self.width_max}")
-        if self.height_min is not None:
-            parts.append(f"h≥{self.height_min}")
-        if self.height_max is not None:
-            parts.append(f"h≤{self.height_max}")
-        if self.duration_min is not None:
-            parts.append(f"dur≥{self.duration_min:g}s")
-        if self.duration_max is not None:
-            parts.append(f"dur≤{self.duration_max:g}s")
-        if self.created_from is not None:
-            parts.append(f"created≥{self.created_from}")
-        if self.created_to is not None:
-            parts.append(f"created≤{self.created_to}")
-        if self.added_from is not None:
-            parts.append(f"added≥{self.added_from}")
-        if self.added_to is not None:
-            parts.append(f"added≤{self.added_to}")
-        if self.rating is not None:
-            parts.append(rating_chip_label(self.rating_op, self.rating))
-        return parts
-
 
 def parse_filter_date(text: str) -> date_cls | None:
     """YYYY-MM-DD, YYYY/MM/DD, or M/D/YYYY. None if empty or invalid."""

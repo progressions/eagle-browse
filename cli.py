@@ -21,8 +21,8 @@ import os
 import sys
 from typing import Any
 
-from api import EagleAPI, _UNSET, build_parser as _api_build_parser
-from library import DEFAULT_LIBRARY, DEFAULT_LIBRARY_SPEC
+from api import EagleAPI, _UNSET
+from library import DEFAULT_LIBRARY_SPEC
 from write import WriteError
 
 

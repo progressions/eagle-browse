@@ -184,63 +184,6 @@ def _pack_item(
     return (*data, _row_checksum(data))
 
 
-def _item_from_row(
-    images_prefix: str,
-    dname: str,
-    meta_stamp: tuple[int, int, int, int],
-    iid: str,
-    name: str,
-    ext: str,
-    tags_s: str,
-    folders_s: str,
-    is_del: int,
-    size: int,
-    width: int,
-    height: int,
-    annotation: str,
-    modification_time: int,
-    btime: int,
-    created_time: int,
-    star: int | None,
-    duration: float | None,
-    original: str,
-    thumb: str | None,
-    *,
-    empty_fs: frozenset[str] = frozenset(),
-) -> Item:
-    tags = _decode_list(tags_s)
-    folders = _decode_list(folders_s)
-    dir_str = images_prefix + dname
-    dir_path = Path(dir_str)
-    orig_path = Path(dir_str + "/" + original)
-    thumb_path = Path(dir_str + "/" + thumb) if thumb is not None else None
-    return Item(
-        id=iid,
-        name=name,
-        ext=ext,
-        tags=tags,
-        folders=folders,
-        path=orig_path,
-        thumb=thumb_path,
-        is_deleted=bool(is_del),
-        size=int(size),
-        width=int(width),
-        height=int(height),
-        annotation=annotation,
-        modification_time=int(modification_time),
-        btime=int(btime),
-        created_time=int(created_time),
-        star=star,
-        duration=duration,
-        item_dir=dir_path,
-        tag_set=frozenset(tags) if tags else empty_fs,
-        folder_set=frozenset(folders) if folders else empty_fs,
-        name_lower=name.lower(),
-        ext_lower=ext.lower(),
-        meta_stamp=meta_stamp,
-    )
-
-
 def _validated_item(
     dir_str: str,
     dname: str,

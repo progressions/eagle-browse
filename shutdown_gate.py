@@ -7,11 +7,6 @@ from collections.abc import Callable
 from typing import Any
 
 
-def idle_allowed(shutdown: threading.Event) -> bool:
-    """True when UI callbacks from workers may still run."""
-    return not shutdown.is_set()
-
-
 def wrap_idle_callback(
     shutdown: threading.Event,
     callback: Callable[..., Any],

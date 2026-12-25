@@ -12,7 +12,7 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-from audio_crop import MIN_CROP_S, format_time  # noqa: F401
+from audio_crop import MIN_CROP_S
 from write import (
     WriteError,
     announce_imported_ids,
@@ -34,13 +34,6 @@ def _compact_time(seconds: float) -> str:
         frac = 0
     minutes, secs = divmod(whole, 60)
     return f"{minutes}m{secs:02d}.{frac:02d}s"
-
-
-def marks_path(item: Any) -> Path:
-    item_dir = getattr(item, "item_dir", None)
-    if item_dir is None:
-        raise WriteError("No item directory")
-    return Path(item_dir) / MARKS_FILENAME
 
 
 def load_marks(item: Any) -> dict[str, float]:
