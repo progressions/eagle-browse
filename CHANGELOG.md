@@ -7,6 +7,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.1.31] — 2026-12-25
+
+### Changed
+
+- Default the `u → f` Flat-lay dialog and `post_flat_lay` integration to **Ideogram 4.6** (`1008×1792`, local Qwen3-VL auto-extraction with optional notes) on PromptForge, while keeping **Qwen 2.1** (`864×1536`) selectable as fallback.
+
 ### Fixed
 
 - `eagle-server` no longer logs a traceback each time a client drops its connection.
