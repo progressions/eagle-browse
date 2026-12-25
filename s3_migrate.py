@@ -504,7 +504,15 @@ def main(argv: list[str] | None = None) -> int:
 
         def _prog(done: int, total: int) -> None:
             if not as_json:
-                print(f"  progress: {done}/{total}", file=sys.stderr)
+                dt = max(0.001, time.perf_counter() - t0)
+                rate = done / dt
+                eta_min = ((total - done) / rate / 60.0) if rate > 0 else 0.0
+                print(
+                    f"  progress: {done}/{total} ({100.0 * done / max(1, total):.1f}%) · "
+                    f"{rate:.1f} items/s · ETA {eta_min:.1f}m",
+                    file=sys.stderr,
+                    flush=True,
+                )
 
         summary = migrate_local_to_s3(
             args.local_library,
