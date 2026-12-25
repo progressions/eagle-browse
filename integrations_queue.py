@@ -41,11 +41,16 @@ EDIT_ENGINES = tuple(EDIT_ENGINE_LABELS)
 DEFAULT_BUST_ENGINE = "qwen"
 DEFAULT_WARDROBE_ENGINE = "qwen"
 DEFAULT_EDIT_ENGINE = "qwen"
+DEFAULT_FLAT_LAY_ENGINE = "ideogram"
+FLAT_LAY_ENGINES = ("ideogram", "qwen")
 # PromptForge Qwen Image 2.1 edit: image1 = focused still, image2–10 = extras (#577).
 EDIT_REF_LIMIT = 9
-# Flat-lay (#510/#576): Qwen Image 2.1 wardrobe extraction, 9:16 wood pad.
-FLAT_LAY_W = 864
-FLAT_LAY_H = 1536
+# Flat-lay (#510/#576): Ideogram 4.6 + local Qwen3-VL default (1008×1792),
+# with Qwen 2.1 (864×1536) retained as explicit fallback.
+FLAT_LAY_W = 1008
+FLAT_LAY_H = 1792
+QWEN_FLAT_LAY_W = 864
+QWEN_FLAT_LAY_H = 1536
 DEFAULT_FLAT_LAY_PROMPT = """Extract the clothing and create a flat mockup.
 Create a flat lay wardrobe sheet from the outfit shown in the reference image.
 Remove any human figure completely. Extract each individual clothing item and
@@ -456,21 +461,35 @@ def flat_lay_prompt_for(item: Any, prompt: str | None = None) -> str:
     return f"{DEFAULT_FLAT_LAY_PROMPT.strip()}\n\n{extras}"
 
 
+def normalize_flat_lay_engine(raw: str | None) -> str:
+    """Normalize a flat-lay engine key; defaults to Ideogram 4.6, allows Qwen fallback."""
+    key = (raw or "").strip().lower()
+    if key in ("qwen", "qwen2.1"):
+        return "qwen"
+    return DEFAULT_FLAT_LAY_ENGINE
+
+
 def post_flat_lay(
     item: Any,
     *,
     prompt: str | None = None,
-    engine: str = DEFAULT_EDIT_ENGINE,
+    engine: str = DEFAULT_FLAT_LAY_ENGINE,
 ) -> IntegrationResult:
-    """POST /api/v1/edit as Qwen 2.1 wardrobe flat-lay (#510/#576)."""
-    text = flat_lay_prompt_for(item, prompt)
-    # PromptForge pads the source to 864×1536 before the Qwen edit.
-    _ = engine  # Flat-lay uses Qwen regardless of the UI engine selection.
-    eng = "qwen"
+    """POST /api/v1/edit as wardrobe flat-lay (Ideogram 4.6 default, Qwen 2.1 fallback)."""
     if _file_missing(item):
         return IntegrationResult(STATUS_FILE_MISSING, "File missing")
     if not getattr(item, "is_image", False):
         return IntegrationResult(STATUS_UNSUPPORTED, "Flat-lay is for stills")
+
+    eng = normalize_flat_lay_engine(engine)
+    if eng == "qwen":
+        text = flat_lay_prompt_for(item, prompt)
+        width, height = QWEN_FLAT_LAY_W, QWEN_FLAT_LAY_H
+        label = "Qwen 2.1"
+    else:
+        text = (prompt or "").strip() or "auto"
+        width, height = FLAT_LAY_W, FLAT_LAY_H
+        label = "Ideogram 4.6"
 
     payload: dict[str, Any] = {
         "eagle_id": str(item.id),
@@ -478,10 +497,10 @@ def post_flat_lay(
         "engine": eng,
         "job": "flat-lay",
         "character": character_for(item),
-        "width": FLAT_LAY_W,
-        "height": FLAT_LAY_H,
+        "width": width,
+        "height": height,
     }
     result = _post_json(EDIT_PATH, payload)
     if result.status == STATUS_OK:
-        return IntegrationResult(STATUS_OK, "Queued flat-lay (Qwen 2.1) on Eric")
+        return IntegrationResult(STATUS_OK, f"Queued flat-lay ({label}) on Eric")
     return result

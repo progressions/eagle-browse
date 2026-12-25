@@ -5695,21 +5695,21 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
             return
 
         def on_submit(prompt: str, engines: list[str]) -> None:
-            # Flat-lay is Qwen 2.1 only; ignore other toggles.
-            self._queue_flat_lay(item, prompt, engines[0] if engines else "qwen")
+            self._queue_flat_lay(item, prompt, engines[0] if engines else "ideogram")
 
         self._prompt_engine_dialog(
             heading="Flat-lay",
             body=(
-                "Qwen Image 2.1 extract outfit → 9:16 wood wardrobe sheet. "
-                "Engine is locked to Qwen for this recipe. Queues on PromptForge."
+                "Ideogram 4.6 + local Qwen3-VL auto-extracts the outfit into a 9:16 "
+                "wood wardrobe sheet (1008×1792). Leave blank for automatic extraction, "
+                "or add optional notes. Queues on PromptForge."
             ),
-            initial_prompt=flat_lay_prompt_for(item, None),
+            initial_prompt="",
             require_prompt=False,
             empty_toast="",
             on_submit=on_submit,
-            engine_choices=[("qwen", "Qwen 2.1")],
-            default_engine="qwen",
+            engine_choices=[("ideogram", "Ideogram 4.6"), ("qwen", "Qwen 2.1")],
+            default_engine="ideogram",
             multi_engine=False,
         )
 

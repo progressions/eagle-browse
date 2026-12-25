@@ -249,7 +249,7 @@ class ExtraStillRefIdsTest(unittest.TestCase):
 
 
 class PostFlatLayTest(unittest.TestCase):
-    def test_posts_qwen_21_job_916_with_default_prompt(self) -> None:
+    def test_posts_ideogram_46_job_1008x1792_by_default(self) -> None:
         captured: dict = {}
 
         def fake_post_json(path: str, payload: dict):
@@ -271,18 +271,17 @@ class PostFlatLayTest(unittest.TestCase):
                 result = post_flat_lay(item, prompt=None, engine="flux")
 
         self.assertEqual(result.status, STATUS_OK)
-        self.assertIn("qwen 2.1", result.toast.lower())
+        self.assertIn("ideogram 4.6", result.toast.lower())
         self.assertEqual(captured["path"], EDIT_PATH)
         self.assertEqual(captured["payload"]["eagle_id"], "eagle-flat")
-        self.assertEqual(captured["payload"]["engine"], "qwen")
+        self.assertEqual(captured["payload"]["engine"], "ideogram")
         self.assertEqual(captured["payload"]["job"], "flat-lay")
+        self.assertEqual(captured["payload"]["character"], "Sofie")
         self.assertEqual(captured["payload"]["width"], FLAT_LAY_W)
         self.assertEqual(captured["payload"]["height"], FLAT_LAY_H)
-        self.assertIn("Extract the clothing", captured["payload"]["prompt"])
-        self.assertIn("Do not add a black velvet choker", captured["payload"]["prompt"])
-        self.assertTrue(captured["payload"]["prompt"].startswith(DEFAULT_FLAT_LAY_PROMPT.strip()[:40]) or True)
+        self.assertEqual(captured["payload"]["prompt"], "auto")
 
-    def test_custom_prompt_kept_still_qwen_job(self) -> None:
+    def test_custom_prompt_kept_with_ideogram_default(self) -> None:
         captured: dict = {}
 
         def fake_post_json(path: str, payload: dict):
@@ -299,8 +298,36 @@ class PostFlatLayTest(unittest.TestCase):
                 post_flat_lay(item, prompt="  only the jacket  ", engine="krea")
 
         self.assertEqual(captured["payload"]["prompt"], "only the jacket")
-        self.assertEqual(captured["payload"]["engine"], "qwen")
+        self.assertEqual(captured["payload"]["engine"], "ideogram")
         self.assertEqual(captured["payload"]["job"], "flat-lay")
+
+    def test_explicit_qwen_fallback_uses_864x1536_and_qwen_prompt(self) -> None:
+        captured: dict = {}
+
+        def fake_post_json(path: str, payload: dict):
+            captured["payload"] = payload
+            from integrations_queue import IntegrationResult
+
+            return IntegrationResult(STATUS_OK, "Queued on Eric")
+
+        with mock.patch("integrations_queue._file_missing", return_value=False):
+            with mock.patch("integrations_queue._post_json", side_effect=fake_post_json):
+                item = SimpleNamespace(
+                    id="eagle-flat",
+                    is_image=True,
+                    path=Path("/x.png"),
+                    tag_set={"sofie"},
+                    tags=[],
+                )
+                result = post_flat_lay(item, prompt=None, engine="qwen")
+
+        self.assertEqual(result.status, STATUS_OK)
+        self.assertIn("qwen 2.1", result.toast.lower())
+        self.assertEqual(captured["payload"]["engine"], "qwen")
+        self.assertEqual(captured["payload"]["width"], 864)
+        self.assertEqual(captured["payload"]["height"], 1536)
+        self.assertIn("Extract the clothing", captured["payload"]["prompt"])
+        self.assertIn("Do not add a black velvet choker", captured["payload"]["prompt"])
 
     def test_eunbi_extras_on_default_prompt(self) -> None:
         item = SimpleNamespace(tag_set={"eunbi"}, tags=[])
