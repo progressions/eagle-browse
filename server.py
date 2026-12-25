@@ -652,6 +652,13 @@ class EagleHTTPServer(ThreadingHTTPServer):
         self.quiet = quiet
         super().__init__(server_address, _EagleRequestHandler)
 
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        # Clients drop idle keep-alive connections all day. That is normal, and
+        # the default handler would print a full traceback for each one.
+        if isinstance(sys.exception(), ConnectionError):
+            return
+        super().handle_error(request, client_address)
+
 
 class _EagleRequestHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
