@@ -1904,9 +1904,10 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
             self.insp_path.set_text(str(it.remote_path or it.path))
             self._set_inspector_preview(it)
             is_remote = bool(self.library.is_remote)
+            can_edit = self._can_edit_media()
             if hasattr(self, "crop_btn"):
                 self.crop_btn.set_sensitive(
-                    bool((not is_remote) and (it.is_image or it.is_audio) and has_media)
+                    bool(can_edit and (it.is_image or it.is_audio) and has_media)
                 )
             if hasattr(self, "upscale_btn"):
                 self.upscale_btn.set_sensitive(
@@ -1917,7 +1918,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
                 self.insp_rename_btn.set_sensitive(can_rename)
             if hasattr(self, "crop_916_btn"):
                 self.crop_916_btn.set_sensitive(
-                    bool((not is_remote) and it.is_video and has_media)
+                    bool(can_edit and it.is_video and has_media)
                 )
         else:
             self.insp_title.set_text(f"{n} assets selected")
@@ -1941,9 +1942,9 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
                 self.insp_rename_btn.set_sensitive(False)
             if hasattr(self, "crop_916_btn"):
                 vids = (
-                    []
-                    if self.library.is_remote
-                    else [it for it in items if it.is_video and self.library.has_media(it)]
+                    [it for it in items if it.is_video and self.library.has_media(it)]
+                    if self._can_edit_media()
+                    else []
                 )
                 self.crop_916_btn.set_sensitive(bool(vids))
 
@@ -5080,15 +5081,21 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         win.present()
         text.grab_focus()
 
+    def _can_edit_media(self) -> bool:
+        """True when crop, trim, marks, and frame capture are supported on this backend."""
+        return (not getattr(self.library, "is_remote", False)) or bool(
+            getattr(self.library, "is_s3", False)
+        )
+
     def crop_selected_videos_916(self) -> None:
         """Center-crop selected videos to 9:16 as new untagged items."""
         if self._picker_blocking:
             return
-        if self.library.is_remote:
+        if not self._can_edit_media():
             self._toast("Video crop isn't supported in remote mode yet")
             return
         items = self._effective_hand_off_items()
-        videos = [it for it in items if it.is_video and it.path.is_file()]
+        videos = [it for it in items if it.is_video and self.library.has_media(it)]
         if not videos:
             self._toast("Select a video")
             return
@@ -5096,46 +5103,56 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         from import_media import _video_meta
         from write import WriteError
 
-        created: list[Item] = []
-        skipped = 0
-        errors: list[str] = []
-        for it in videos:
-            w, h = int(it.width or 0), int(it.height or 0)
-            if w <= 0 or h <= 0:
-                w, h, _ = _video_meta(it.path)
-            if w > 0 and h > 0 and abs((w / h) - (9 / 16)) < 0.02:
-                skipped += 1
-                continue
-            try:
-                rect = resolve_crop_rect(w or 0, h or 0, aspect="9:16", anchor="center")
-                new = save_video_crop_as_new_item(self.library.root, it, rect)
-                self.library.upsert_item(new)
-                new = self._auto_join_set(it, new)
-                created.append(new)
-            except WriteError as exc:
-                errors.append(f"{it.display_name}: {exc}")
-            except Exception as exc:  # noqa: BLE001
-                errors.append(f"{it.display_name}: {exc}")
+        def run_crop(resolved: list[tuple[Item, Path | None]]) -> None:
+            created: list[Item] = []
+            skipped = 0
+            errors: list[str] = []
+            is_s3 = bool(getattr(self.library, "is_s3", False))
+            for it, local_p in resolved:
+                if local_p is None or not local_p.is_file():
+                    errors.append(f"{it.display_name}: file unavailable")
+                    continue
+                w, h = int(it.width or 0), int(it.height or 0)
+                if w <= 0 or h <= 0:
+                    w, h, _ = _video_meta(local_p)
+                if w > 0 and h > 0 and abs((w / h) - (9 / 16)) < 0.02:
+                    skipped += 1
+                    continue
+                try:
+                    rect = resolve_crop_rect(w or 0, h or 0, aspect="9:16", anchor="center")
+                    if is_s3:
+                        new = self.library.crop_video_as_new(it, rect)  # type: ignore[attr-defined]
+                    else:
+                        new = save_video_crop_as_new_item(self.library.root, it, rect)
+                        self.library.upsert_item(new)
+                    new = self._auto_join_set(it, new)
+                    created.append(new)
+                except WriteError as exc:
+                    errors.append(f"{it.display_name}: {exc}")
+                except Exception as exc:  # noqa: BLE001
+                    errors.append(f"{it.display_name}: {exc}")
 
-        if created:
-            last = created[-1]
-            self.selected_item = last
-            self._marked = {last.id}
-            self.refresh_items(reset_selection=False)
-            msg = f"9:16 × {len(created)} · {last.width}×{last.height}"
-            if skipped:
-                msg += f" · skipped {skipped} already 9:16"
-            self._toast(msg)
-        elif skipped and not errors:
-            self._toast("Already 9:16")
-        if errors:
-            self._toast(errors[0])
+            if created:
+                last = created[-1]
+                self.selected_item = last
+                self._marked = {last.id}
+                self.refresh_items(reset_selection=False)
+                msg = f"9:16 × {len(created)} · {last.width}×{last.height}"
+                if skipped:
+                    msg += f" · skipped {skipped} already 9:16"
+                self._toast(msg)
+            elif skipped and not errors:
+                self._toast("Already 9:16")
+            if errors:
+                self._toast(errors[0])
+
+        self._with_local_media(videos, run_crop, label="Downloading video")
 
     def open_crop_dialog(self) -> None:
         """Open the crop editor for the focused image or audio file."""
         if self._picker_blocking:
             return
-        if self.library.is_remote:
+        if not self._can_edit_media():
             self._toast("Crop isn't supported in remote mode yet")
             return
         items = self._effective_hand_off_items()
@@ -5154,50 +5171,62 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
             self._toast("Crop works on images and audio")
             return
 
-        self._picker_blocking = True
-        saved: list[tuple[str, Item]] = []
+        def launch(resolved: list[tuple[Item, Path | None]]) -> None:
+            if not resolved or resolved[0][1] is None:
+                self._toast(f"Could not download {item.display_name}")
+                return
+            local_p = resolved[0][1]
+            self._picker_blocking = True
+            saved: list[tuple[str, Item]] = []
 
-        def on_done(mode: str, it: Item) -> None:
-            saved.append((mode, it))
+            def on_done(mode: str, it: Item) -> None:
+                saved.append((mode, it))
 
-        def on_close() -> None:
-            self._picker_blocking = False
+            def on_close() -> None:
+                self._picker_blocking = False
 
-            def after_close() -> bool:
-                if saved:
-                    mode, it = saved[-1]
-                    if mode == "new":
-                        self.library.upsert_item(it)
-                        it = self._auto_join_set(item, it)
-                        self.selected_item = it
-                        self._marked = {it.id}
-                        self.refresh_items(reset_selection=False)
-                        if it.is_audio and it.duration:
-                            detail = f"{it.duration:.2f}s"
+                def after_close() -> bool:
+                    if saved:
+                        mode, it = saved[-1]
+                        if mode == "new":
+                            if not getattr(self.library, "is_s3", False):
+                                self.library.upsert_item(it)
+                            it = self._auto_join_set(item, it)
+                            self.selected_item = it
+                            self._marked = {it.id}
+                            self.refresh_items(reset_selection=False)
+                            if it.is_audio and it.duration:
+                                detail = f"{it.duration:.2f}s"
+                            else:
+                                detail = f"{it.width}×{it.height}"
+                            self._toast(f"Saved as new · {detail}")
                         else:
-                            detail = f"{it.width}×{it.height}"
-                        self._toast(f"Saved as new · {detail}")
-                    else:
-                        self._refresh_after_in_place_edit(it)
-                        if it.is_audio and it.duration:
-                            self._toast(f"Saved crop · {it.duration:.2f}s")
-                        else:
-                            self._toast(f"Saved crop · {it.width}×{it.height}")
-                if not self.is_viewer_open():
-                    self.grid.grab_focus()
-                    self._restore_grid_scroll(scroll)
-                return False
+                            self._refresh_after_in_place_edit(it)
+                            if it.is_audio and it.duration:
+                                self._toast(f"Saved crop · {it.duration:.2f}s")
+                            else:
+                                self._toast(f"Saved crop · {it.width}×{it.height}")
+                    if not self.is_viewer_open():
+                        self.grid.grab_focus()
+                        self._restore_grid_scroll(scroll)
+                    return False
 
-            self._ui_idle(after_close)
+                self._ui_idle(after_close)
 
-        scroll = self._grid_scroll_value()
-        _open(
-            self,
-            item,
-            library_root=self.library.root,
-            on_done=on_done,
-            on_close=on_close,
-        )
+            scroll = self._grid_scroll_value()
+            win = _open(
+                self,
+                item,
+                library_root=self.library.root,
+                library=self.library,
+                local_path=local_p,
+                on_done=on_done,
+                on_close=on_close,
+            )
+            if win is None:
+                self._picker_blocking = False
+
+        self._with_local_media([item], launch, label="Downloading for crop")
 
     def _build_integrations_menu_button(self) -> Gtk.MenuButton:
         """Toolbar menu: Upscale / bust / wardrobe / flat-lay / Make more / Edit (#477/#483/#503/#510)."""
@@ -9232,6 +9261,11 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         return max(0.0, ts_us / 1_000_000.0)
 
     def _load_viewer_marks(self, item: Item) -> None:
+        if getattr(self.library, "is_s3", False):
+            marks = self.library.item_marks(item.id)  # type: ignore[attr-defined]
+            self._viewer_in = marks.get("in")
+            self._viewer_out = marks.get("out")
+            return
         if getattr(item, "is_remote", False):
             self._viewer_in = None
             self._viewer_out = None
@@ -9243,7 +9277,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         self._viewer_out = marks.get("out")
 
     def _sync_viewer_mark_hint(self) -> None:
-        if getattr(self.library, "is_remote", False):
+        if not self._can_edit_media():
             self.viewer_hint.set_text("Space play/pause · Esc close")
             return
         from audio_crop import format_time
@@ -9256,7 +9290,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         self.viewer_hint.set_text("  ·  ".join(bits))
 
     def _mark_viewer(self, which: str) -> None:
-        if getattr(self.library, "is_remote", False):
+        if not self._can_edit_media():
             self._toast("Video marks aren't supported in remote mode yet")
             return
         from video_trim import save_marks
@@ -9274,7 +9308,14 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
             self._toast("Could not read time")
             return
         try:
-            if which == "in":
+            if getattr(self.library, "is_s3", False):
+                if which == "in":
+                    self.library.set_item_marks(item.id, start=seconds)  # type: ignore[attr-defined]
+                    self._viewer_in = seconds
+                else:
+                    self.library.set_item_marks(item.id, end=seconds)  # type: ignore[attr-defined]
+                    self._viewer_out = seconds
+            elif which == "in":
                 save_marks(item, start=seconds)
                 self._viewer_in = seconds
             else:
@@ -9301,7 +9342,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
 
         if self._shutdown.is_set():
             return
-        if getattr(self.library, "is_remote", False):
+        if not self._can_edit_media():
             self._toast("Video trim isn't supported in remote mode yet")
             return
         if self._trim_exporting:
@@ -9327,9 +9368,12 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
 
         def work() -> None:
             try:
-                new_item = save_video_trim_as_new_item(
-                    self.library.root, item, in_s, out_s
-                )
+                if getattr(self.library, "is_s3", False):
+                    new_item = self.library.trim_video_as_new(item, in_s, out_s)  # type: ignore[attr-defined]
+                else:
+                    new_item = save_video_trim_as_new_item(
+                        self.library.root, item, in_s, out_s
+                    )
                 err = None
             except WriteError as exc:
                 new_item = None
@@ -9345,7 +9389,8 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
                 if err is not None or new_item is None:
                     self._toast(f"Cut failed: {err}")
                     return False
-                self.library.upsert_item(new_item)
+                if not getattr(self.library, "is_s3", False):
+                    self.library.upsert_item(new_item)
                 new_item = self._auto_join_set(item, new_item)
                 self.selected_item = new_item
                 self._marked = {new_item.id}
@@ -9367,7 +9412,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
 
         if self._shutdown.is_set():
             return
-        if getattr(self.library, "is_remote", False):
+        if not self._can_edit_media():
             self._toast("Save frame isn't supported in remote mode yet")
             return
         if self._frame_saving:
@@ -9379,8 +9424,8 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         if item is None or not item.is_video:
             self._toast("No video to grab from")
             return
-        if not item.path.is_file():
-            self._toast(f"Missing file: {item.path}")
+        if not self.library.has_media(item):
+            self._toast(f"Missing file: {item.display_name}")
             return
         seconds = self._viewer_seconds()
         if seconds is None:
@@ -9396,9 +9441,14 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
 
         def work() -> None:
             try:
-                new_item = save_video_frame_as_item(
-                    self.library.root, item, seconds, last_frame=last_frame
-                )
+                if getattr(self.library, "is_s3", False):
+                    new_item = self.library.save_video_frame_as_new(  # type: ignore[attr-defined]
+                        item, seconds, last_frame=last_frame
+                    )
+                else:
+                    new_item = save_video_frame_as_item(
+                        self.library.root, item, seconds, last_frame=last_frame
+                    )
                 err = None
             except WriteError as exc:
                 new_item = None
@@ -9414,7 +9464,8 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
                 if err is not None or new_item is None:
                     self._toast(f"Save frame failed: {err}")
                     return False
-                self.library.upsert_item(new_item)
+                if not getattr(self.library, "is_s3", False):
+                    self.library.upsert_item(new_item)
                 new_item = self._auto_join_set(item, new_item)
                 self._toast(
                     f"Saved frame · {where} · {new_item.width}×{new_item.height}"
@@ -9498,17 +9549,17 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         if hasattr(self, "viewer_zoom_in_btn"):
             self.viewer_zoom_in_btn.set_visible(not video and not compare)
             self.viewer_zoom_out_btn.set_visible(not video and not compare)
-        is_remote = bool(getattr(self.library, "is_remote", False))
+        can_edit = self._can_edit_media()
         if hasattr(self, "viewer_save_frame_btn"):
-            self.viewer_save_frame_btn.set_visible(video and not is_remote)
+            self.viewer_save_frame_btn.set_visible(video and can_edit)
         if hasattr(self, "viewer_trim_btn"):
-            self.viewer_trim_btn.set_visible(video and not is_remote)
+            self.viewer_trim_btn.set_visible(video and can_edit)
         if hasattr(self, "crop_916_btn"):
-            self.crop_916_btn.set_visible(video and not is_remote)
+            self.crop_916_btn.set_visible(video and can_edit)
         if hasattr(self, "crop_btn"):
             item = self.selected_item
             can_crop = bool(
-                not is_remote
+                can_edit
                 and not video
                 and not compare
                 and item is not None

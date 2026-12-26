@@ -616,6 +616,29 @@ class S3PeerLibraryTests(unittest.TestCase):
                 self.assertTrue(imp_res["ok"])
                 self.assertIn("cli-test", imp_res["item"]["tags"])
 
+                # B2 crop via EagleAPI (save-as-new AND overwrite)
+                c_new = api.crop(iid, mode="new", x=2, y=2, width=12, height=12)
+                self.assertTrue(c_new["ok"], c_new)
+                self.assertEqual(c_new["item"]["width"], 12)
+                self.assertEqual(c_new["item"]["height"], 12)
+                self.assertNotEqual(c_new["item"]["id"], iid)
+
+                c_over = api.crop(iid, mode="overwrite", x=0, y=0, width=16, height=10)
+                self.assertTrue(c_over["ok"], c_over)
+                self.assertEqual(c_over["item"]["id"], iid)
+                self.assertEqual(c_over["item"]["width"], 16)
+                self.assertEqual(c_over["item"]["height"], 10)
+
+                # A second peer sees the overwritten cropped dimensions & new bytes
+                peer2 = S3EagleLibrary(srv.config(), cache_dir=root / "peer2-crop", client_id="jack")
+                peer2.load(optimistic=False)
+                it_p2 = peer2.items_by_id[iid]
+                self.assertEqual((it_p2.width, it_p2.height), (16, 10))
+                local_p2 = peer2.ensure_local_media(it_p2)
+                self.assertIsNotNone(local_p2)
+                assert local_p2 is not None
+                self.assertTrue(local_p2.is_file())
+
 
 class S3MigrateAndExportTests(unittest.TestCase):
     def test_migrate_resume_verify_and_export_round_trip(self) -> None:

@@ -951,6 +951,8 @@ class CropWindow(Gtk.Window):
         item: Any,
         *,
         library_root: Path | None = None,
+        library: Any = None,
+        local_path: Path | None = None,
         on_done: Callable[[str, Any], None] | None = None,
         on_close: Callable[[], None] | None = None,
     ):
@@ -962,6 +964,7 @@ class CropWindow(Gtk.Window):
             default_height=720,
         )
         self._item = item
+        self._library = library
         if library_root is not None:
             self._library_root = Path(library_root)
         elif item.item_dir is not None:
@@ -974,7 +977,7 @@ class CropWindow(Gtk.Window):
         self._on_close = on_close
         self._closing = False
 
-        path = Path(item.path)
+        path = Path(local_path) if local_path is not None else Path(item.path)
         self._pixbuf = _load_pixbuf(path)
 
         self._img_w = int(self._pixbuf.get_width())
@@ -1421,6 +1424,16 @@ class CropWindow(Gtk.Window):
     def _save_original(self) -> None:
         """Overwrite the source media with the crop."""
         item = self._item
+        if getattr(self._library, "is_s3", False):
+            try:
+                updated = self._library.crop_image(item, self._rect, mode="overwrite")
+            except WriteError as exc:
+                self._error_toast(str(exc))
+                return
+            if self._on_done:
+                self._on_done("overwrite", updated)
+            self._close()
+            return
         if item.item_dir is None:
             self._error_toast("No item directory")
             return
@@ -1436,6 +1449,16 @@ class CropWindow(Gtk.Window):
     def _save_as(self) -> None:
         """Create a new library item from the crop (untagged, uncategorized)."""
         item = self._item
+        if getattr(self._library, "is_s3", False):
+            try:
+                new_item = self._library.crop_image(item, self._rect, mode="new")
+            except WriteError as exc:
+                self._error_toast(str(exc))
+                return
+            if self._on_done:
+                self._on_done("new", new_item)
+            self._close()
+            return
         if item.item_dir is None:
             self._error_toast("No item directory")
             return
@@ -1481,6 +1504,8 @@ def open_crop_dialog(
     item: Any,
     *,
     library_root: Path | None = None,
+    library: Any = None,
+    local_path: Path | None = None,
     on_done: Callable[[str, Any], None] | None = None,
     on_close: Callable[[], None] | None = None,
 ) -> CropWindow | None:
@@ -1494,7 +1519,7 @@ def open_crop_dialog(
         if hasattr(parent, "_toast"):
             parent._toast("Crop works on images only")  # noqa: SLF001
         return None
-    path = getattr(item, "path", None)
+    path = local_path if local_path is not None else getattr(item, "path", None)
     if path is None or not Path(path).is_file():
         if hasattr(parent, "_toast"):
             parent._toast("Image file missing")  # noqa: SLF001
@@ -1504,6 +1529,8 @@ def open_crop_dialog(
             parent,
             item,
             library_root=library_root,
+            library=library,
+            local_path=Path(path),
             on_done=on_done,
             on_close=on_close,
         )

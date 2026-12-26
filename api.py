@@ -653,7 +653,8 @@ class EagleAPI:
         Returns JSON-shaped dict with ``ok``, ``mode``, ``rect``, and ``item``
         (the overwritten or newly created item).
         """
-        if self.library.is_remote:
+        is_s3 = bool(getattr(self.library, "is_s3", False))
+        if self.library.is_remote and not is_s3:
             return {
                 "ok": False,
                 "error": "Crop is not supported in remote library mode yet (Phase 2)",
@@ -691,7 +692,11 @@ class EagleAPI:
             src_w = int(item.width or 0)
             src_h = int(item.height or 0)
             if item.is_video and (src_w <= 0 or src_h <= 0):
-                src_w, src_h, _ = _video_meta(item.path)
+                probe_path = (
+                    self.library.ensure_local_media(item) if is_s3 else item.path
+                )
+                if probe_path is not None:
+                    src_w, src_h, _ = _video_meta(probe_path)
             rect = resolve_crop_rect(
                 src_w,
                 src_h,
@@ -702,7 +707,13 @@ class EagleAPI:
                 aspect=aspect,
                 anchor=anchor,
             )
-            if item.is_video:
+            if is_s3:
+                if item.is_video:
+                    mode_l = "new"
+                    out = self.library.crop_video_as_new(item, rect)  # type: ignore[attr-defined]
+                else:
+                    out = self.library.crop_image(item, rect, mode=mode_l)  # type: ignore[attr-defined]
+            elif item.is_video:
                 # Never overwrite the 1:1 source — always write a new item.
                 mode_l = "new"
                 out = save_video_crop_as_new_item(self.library.root, item, rect)
@@ -716,8 +727,9 @@ class EagleAPI:
                 out = save_crop_as_new_item(self.library.root, item, rect)
                 self.library.items_by_id[out.id] = out
                 self.library.items.insert(0, out)
-            self.library._invalidate_caches()  # noqa: SLF001
-            self.library._sync_catalog_items([out])  # noqa: SLF001
+            if not is_s3:
+                self.library._invalidate_caches()  # noqa: SLF001
+                self.library._sync_catalog_items([out])  # noqa: SLF001
         except WriteError as exc:
             return {"ok": False, "error": str(exc)}
         except Exception as exc:  # noqa: BLE001
@@ -812,7 +824,8 @@ class EagleAPI:
         end: float | None = None,
     ) -> dict[str, Any]:
         """Cut [start, end] to a new H.264 item. Omitted times use sidecar marks."""
-        if self.library.is_remote:
+        is_s3 = bool(getattr(self.library, "is_s3", False))
+        if self.library.is_remote and not is_s3:
             return {
                 "ok": False,
                 "error": "Video trim is not supported in remote library mode yet (Phase 2)",
@@ -828,18 +841,22 @@ class EagleAPI:
             return {"ok": False, "error": f"Unknown item id: {iid}"}
         if not item.is_video:
             return {"ok": False, "error": "Trim only works on videos"}
-        marks = load_marks(item)
+        marks = self.library.item_marks(iid) if is_s3 else load_marks(item)  # type: ignore[attr-defined]
         in_s = float(start) if start is not None else marks.get("in")
         out_s = float(end) if end is not None else marks.get("out")
         if in_s is None or out_s is None:
             return {"ok": False, "error": "need in and out"}
         try:
-            save_marks(item, start=in_s, end=out_s)
-            out = save_video_trim_as_new_item(self.library.root, item, in_s, out_s)
-            self.library.items_by_id[out.id] = out
-            self.library.items.insert(0, out)
-            self.library._invalidate_caches()  # noqa: SLF001
-            self.library._sync_catalog_items([out])  # noqa: SLF001
+            if is_s3:
+                self.library.set_item_marks(iid, start=in_s, end=out_s)  # type: ignore[attr-defined]
+                out = self.library.trim_video_as_new(item, in_s, out_s)  # type: ignore[attr-defined]
+            else:
+                save_marks(item, start=in_s, end=out_s)
+                out = save_video_trim_as_new_item(self.library.root, item, in_s, out_s)
+                self.library.items_by_id[out.id] = out
+                self.library.items.insert(0, out)
+                self.library._invalidate_caches()  # noqa: SLF001
+                self.library._sync_catalog_items([out])  # noqa: SLF001
         except WriteError as exc:
             return {"ok": False, "error": str(exc)}
         except Exception as exc:  # noqa: BLE001

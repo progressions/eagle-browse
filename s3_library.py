@@ -2189,3 +2189,217 @@ class S3EagleLibrary(EagleLibrary):
                 )
             )
         return results
+
+    # ── Media editing (crop, audio crop, video 9:16, trim, frame grab) ──
+
+    def replace_item_media(self, item_id: str, new_file: Path) -> Item:
+        """Replace an existing item's media in B2 with a versioned key, keeping metadata."""
+        item = self.items_by_id.get(item_id)
+        if item is None:
+            raise WriteError(f"Unknown item id: {item_id}")
+        src = Path(new_file)
+        if not src.is_file():
+            raise WriteError(f"Replacement file not found: {src}")
+
+        ext = media_ext(src) or item.ext or "png"
+        size = src.stat().st_size
+        sha256 = _file_sha256(src)
+        kind = _media_kind(src)
+        width, height = int(item.width or 0), int(item.height or 0)
+        duration = item.duration
+        if kind == "image":
+            width, height = _image_size(src)
+        elif kind == "video":
+            width, height, dur = _video_meta(src)
+            duration = dur if dur > 0 else duration
+        elif kind == "audio":
+            from audio_crop import probe_duration
+
+            dur = probe_duration(src)
+            if dur > 0:
+                duration = dur
+
+        now = _now_ms()
+        # Use a versioned object key so peer caches invalidate cleanly without clobbering
+        safe_base = _safe_filename(f"{item.name}_{now}.{ext}", f"{item_id}_{now}.{ext}")
+        media_key = self.s3_config.full_key(f"media/{item_id}/{safe_base}")
+        old_rec = self._cloud_records.get(item_id, CloudRecord())
+        thumb_key = old_rec.thumb_key
+
+        with tempfile.TemporaryDirectory(prefix="eagle-s3-replace-") as tmpdir:
+            tmp_root = Path(tmpdir)
+            thumb_tmp: Path | None = None
+            thumb_ext = "png"
+            if kind == "image":
+                cand = tmp_root / f"{item_id}_thumbnail.png"
+                if _make_image_thumbnail(src, cand):
+                    thumb_tmp = cand
+                    thumb_ext = "png"
+            elif kind == "video":
+                cand = tmp_root / f"{item_id}_thumbnail.jpg"
+                if _make_video_thumbnail(src, cand):
+                    thumb_tmp = cand
+                    thumb_ext = "jpg"
+            elif kind == "audio":
+                cand = tmp_root / f"{item_id}_thumbnail.png"
+                if _make_audio_thumbnail(cand):
+                    thumb_tmp = cand
+                    thumb_ext = "png"
+
+            try:
+                self.s3.put_file(media_key, src, content_type=_guess_mime(src))
+                if thumb_tmp is not None and thumb_tmp.is_file():
+                    thumb_key = self.s3_config.full_key(f"thumbs/{item_id}_{now}.{thumb_ext}")
+                    self.s3.put_file(thumb_key, thumb_tmp, content_type=_guess_mime(thumb_tmp))
+            except S3Error as exc:
+                raise WriteError(f"B2 upload failed: {exc}") from exc
+
+            new_rec = CloudRecord(
+                media_key=media_key,
+                thumb_key=thumb_key,
+                sha256=sha256,
+                marks=dict(old_rec.marks),
+            )
+            updated_dict = _item_to_cloud_dict(item, new_rec)
+            updated_dict["ext"] = ext
+            updated_dict["size"] = size
+            updated_dict["width"] = width
+            updated_dict["height"] = height
+            updated_dict["duration"] = duration
+            updated_dict["modification_time"] = now
+
+            self._publish_event({"op": "item_import", "item": updated_dict, "ts_ms": now})
+
+            updated_item = self.items_by_id[item_id]
+            self.cache.media.seed(
+                f"m:{updated_item.id}:{media_key}",
+                self.cache.media_filename(updated_item, media_key),
+                src,
+            )
+            if thumb_tmp is not None and thumb_key:
+                self.cache.thumbs.seed(
+                    f"t:{updated_item.id}:{int(updated_item.modification_time or 0)}",
+                    self.cache.thumb_filename(updated_item, thumb_key),
+                    thumb_tmp,
+                )
+        return self.items_by_id[item_id]
+
+    def crop_image(self, item: Item, rect: Any, *, mode: str = "overwrite") -> Item:
+        """Crop *item* locally from B2 cache and upload either as overwrite or a new item."""
+        from crop import _clamp_rect_for_item, _write_crop_pixels
+
+        local_src = self.ensure_local_media(item)
+        if local_src is None or not local_src.is_file():
+            raise WriteError(f"Could not download {item.display_name} from B2")
+        clamped = _clamp_rect_for_item(item, local_src, rect)
+        ext = (item.ext or local_src.suffix.lstrip(".") or "png").lower()
+
+        with tempfile.TemporaryDirectory(prefix="eagle-s3-crop-") as tmpdir:
+            if mode == "overwrite":
+                out_path = Path(tmpdir) / f"{item.name}.{ext}"
+                _write_crop_pixels(local_src, out_path, clamped, ext)
+                return self.replace_item_media(item.id, out_path)
+            stem = f"{item.name}_crop"
+            out_path = Path(tmpdir) / f"{stem}.{ext}"
+            _write_crop_pixels(local_src, out_path, clamped, ext)
+            res = self.import_path(
+                out_path,
+                move_source=False,
+                dup_policy="new",
+                check_complete=False,
+            )
+            if not res.ok or not res.item_id:
+                raise WriteError(res.error or "Failed to upload cropped image to B2")
+            return self.items_by_id[res.item_id]
+
+    def crop_audio(self, item: Item, start_s: float, end_s: float, *, mode: str = "overwrite") -> Item:
+        """Crop audio *item* to [start_s, end_s] and upload to B2."""
+        from audio_crop import write_audio_segment
+
+        local_src = self.ensure_local_media(item)
+        if local_src is None or not local_src.is_file():
+            raise WriteError(f"Could not download {item.display_name} from B2")
+        ext = (item.ext or local_src.suffix.lstrip(".") or "mp3").lower()
+
+        with tempfile.TemporaryDirectory(prefix="eagle-s3-acrop-") as tmpdir:
+            if mode == "overwrite":
+                out_path = Path(tmpdir) / f"{item.name}.{ext}"
+                write_audio_segment(local_src, out_path, start_s, end_s)
+                return self.replace_item_media(item.id, out_path)
+            out_path = Path(tmpdir) / f"{item.name}_crop.{ext}"
+            write_audio_segment(local_src, out_path, start_s, end_s)
+            res = self.import_path(
+                out_path,
+                move_source=False,
+                dup_policy="new",
+                check_complete=False,
+            )
+            if not res.ok or not res.item_id:
+                raise WriteError(res.error or "Failed to upload cropped audio to B2")
+            return self.items_by_id[res.item_id]
+
+    def crop_video_as_new(self, item: Item, rect: Any) -> Item:
+        """Crop video *item* to *rect* and upload as a new H.264 item in B2."""
+        from crop import write_video_crop
+
+        local_src = self.ensure_local_media(item)
+        if local_src is None or not local_src.is_file():
+            raise WriteError(f"Could not download {item.display_name} from B2")
+        with tempfile.TemporaryDirectory(prefix="eagle-s3-vcrop-") as tmpdir:
+            out_path = Path(tmpdir) / f"{item.name}_9x16.mp4"
+            write_video_crop(local_src, out_path, rect)
+            res = self.import_path(
+                out_path,
+                move_source=False,
+                dup_policy="new",
+                check_complete=False,
+            )
+            if not res.ok or not res.item_id:
+                raise WriteError(res.error or "Failed to upload cropped video to B2")
+            return self.items_by_id[res.item_id]
+
+    def trim_video_as_new(self, item: Item, start_s: float, end_s: float) -> Item:
+        """Cut video *item* to [start_s, end_s] and upload as a new H.264 item in B2."""
+        from video_trim import _compact_time, write_video_segment
+
+        local_src = self.ensure_local_media(item)
+        if local_src is None or not local_src.is_file():
+            raise WriteError(f"Could not download {item.display_name} from B2")
+        with tempfile.TemporaryDirectory(prefix="eagle-s3-vtrim-") as tmpdir:
+            out_path = (
+                Path(tmpdir)
+                / f"{item.name}_cut_{_compact_time(start_s)}-{_compact_time(end_s)}.mp4"
+            )
+            write_video_segment(local_src, out_path, start_s, end_s)
+            res = self.import_path(
+                out_path,
+                move_source=False,
+                dup_policy="new",
+                check_complete=False,
+            )
+            if not res.ok or not res.item_id:
+                raise WriteError(res.error or "Failed to upload trimmed video to B2")
+            return self.items_by_id[res.item_id]
+
+    def save_video_frame_as_new(
+        self, item: Item, seconds: float, *, last_frame: bool = False
+    ) -> Item:
+        """Extract a still frame from video *item* and upload as a new PNG item in B2."""
+        from import_media import _frame_item_name, extract_video_frame
+
+        local_src = self.ensure_local_media(item)
+        if local_src is None or not local_src.is_file():
+            raise WriteError(f"Could not download {item.display_name} from B2")
+        with tempfile.TemporaryDirectory(prefix="eagle-s3-frame-") as tmpdir:
+            stem = _frame_item_name(item.name, seconds)
+            out_path = Path(tmpdir) / f"{stem}.png"
+            extract_video_frame(local_src, out_path, seconds, last_frame=last_frame)
+            res = self.import_path(
+                out_path,
+                move_source=False,
+                dup_policy="new",
+                check_complete=False,
+            )
+            if not res.ok or not res.item_id:
+                raise WriteError(res.error or "Failed to upload extracted frame to B2")
+            return self.items_by_id[res.item_id]

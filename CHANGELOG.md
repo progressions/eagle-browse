@@ -7,6 +7,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.1.33] — 2026-12-26
+
+### Added
+
+- Enable image crop (overwrite and save-as-new), audio crop, 9:16 video crop, video in/out marks, video trim (`x`), and save video frame (`p`) directly in Backblaze B2 / S3 mode (GUI and `eagle-api`).
+
 ## [0.1.32] — 2026-12-26
 
 ### Added

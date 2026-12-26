@@ -365,6 +365,8 @@ class AudioCropWindow(Gtk.Window):
         item: Any,
         *,
         library_root: Path | None = None,
+        library: Any = None,
+        local_path: Path | None = None,
         on_done: Callable[[str, Any], None] | None = None,
         on_close: Callable[[], None] | None = None,
     ):
@@ -376,6 +378,7 @@ class AudioCropWindow(Gtk.Window):
             default_height=280,
         )
         self._item = item
+        self._library = library
         if library_root is not None:
             self._library_root = Path(library_root)
         elif item.item_dir is not None:
@@ -385,7 +388,7 @@ class AudioCropWindow(Gtk.Window):
         self._on_done = on_done
         self._on_close = on_close
         self._closing = False
-        self._path = Path(item.path)
+        self._path = Path(local_path) if local_path is not None else Path(item.path)
         self._duration = float(item.duration or 0) or probe_duration(self._path)
         if self._duration <= MIN_CROP_S:
             raise WriteError("Audio is too short to crop")
@@ -771,6 +774,18 @@ class AudioCropWindow(Gtk.Window):
 
     def _save_original(self) -> None:
         self._stop_preview()
+        if getattr(self._library, "is_s3", False):
+            try:
+                updated = self._library.crop_audio(
+                    self._item, self._start, self._end, mode="overwrite"
+                )
+            except WriteError as exc:
+                self._error_toast(str(exc))
+                return
+            if self._on_done:
+                self._on_done("overwrite", updated)
+            self._close()
+            return
         try:
             apply_audio_crop_to_item(
                 self._library_root, self._item, self._start, self._end
@@ -784,6 +799,18 @@ class AudioCropWindow(Gtk.Window):
 
     def _save_as(self) -> None:
         self._stop_preview()
+        if getattr(self._library, "is_s3", False):
+            try:
+                new_item = self._library.crop_audio(
+                    self._item, self._start, self._end, mode="new"
+                )
+            except WriteError as exc:
+                self._error_toast(str(exc))
+                return
+            if self._on_done:
+                self._on_done("new", new_item)
+            self._close()
+            return
         try:
             new_item = save_audio_crop_as_new_item(
                 self._library_root, self._item, self._start, self._end
@@ -833,6 +860,8 @@ def open_audio_crop_dialog(
     item: Any,
     *,
     library_root: Path | None = None,
+    library: Any = None,
+    local_path: Path | None = None,
     on_done: Callable[[str, Any], None] | None = None,
     on_close: Callable[[], None] | None = None,
 ) -> AudioCropWindow | None:
@@ -840,7 +869,7 @@ def open_audio_crop_dialog(
         if hasattr(parent, "_toast"):
             parent._toast("Not an audio file")  # noqa: SLF001
         return None
-    path = getattr(item, "path", None)
+    path = local_path if local_path is not None else getattr(item, "path", None)
     if path is None or not Path(path).is_file():
         if hasattr(parent, "_toast"):
             parent._toast("Audio file missing")  # noqa: SLF001
@@ -850,6 +879,8 @@ def open_audio_crop_dialog(
             parent,
             item,
             library_root=library_root,
+            library=library,
+            local_path=Path(path),
             on_done=on_done,
             on_close=on_close,
         )
