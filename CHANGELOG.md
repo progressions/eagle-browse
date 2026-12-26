@@ -7,6 +7,15 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.1.32] — 2026-12-26
+
+### Added
+
+- Serverless S3 / Backblaze B2 peer backend (`s3_client.py`, `s3_library.py`) with zero external Python dependencies, append-only event log, compacted gzipped snapshots, independent bounded LRU caches for originals (`s3_cache_mb`) and thumbnails (`s3_thumb_cache_mb`), and presigned `Range` video streaming.
+- `eagle-cloud` CLI (`migrate`, `verify`, `compact`, `status`, `cache-prune`, `export`) with resumable parallel uploads and graceful `SIGTERM` pause/resume.
+- Direct B2/S3 support in `eagle-inbox-watch` and manual GUI inbox import (`i`) so any peer host can import directly to B2.
+- `eagle-api get` auto-hydration on B2/S3 (with `--no-ensure`), `eagle-api path <ID>`, and `eagle-api import <file>`.
+
 ## [0.1.31] — 2026-12-25
 
 ### Changed
