@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import concurrent.futures
+import datetime as _dt
 import gzip
 import json
 import os
@@ -37,10 +38,11 @@ from import_media import (
 from library import EagleLibrary, Item
 from remote_library import _safe_filename
 from remote_protocol import serialize_folders, serialize_smart_folders
-from s3_client import S3Client, S3Config, S3NotFound, parse_s3_uri
+from s3_client import S3Client, S3Config, S3Error, S3NotFound, parse_s3_uri
 from s3_library import (
     CloudRecord,
     S3EagleLibrary,
+    _event_ts_from_key,
     _file_sha256,
     _guess_mime,
     _item_to_cloud_dict,
@@ -456,6 +458,134 @@ def export_s3_to_local(
         }
 
 
+def _parse_iso_ts_ms(raw: str) -> int | None:
+    text = (raw or "").strip()
+    if not text:
+        return None
+    try:
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        dt = _dt.datetime.fromisoformat(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=_dt.timezone.utc)
+        return int(dt.timestamp() * 1000)
+    except ValueError:
+        return None
+
+
+def gc_s3_library(
+    s3_config: S3Config,
+    *,
+    keep_snapshots: int = 5,
+    min_age_hours: float = 24.0,
+    dry_run: bool = False,
+    client: S3Client | None = None,
+) -> dict[str, Any]:
+    """Delete unreferenced media/thumb blobs, old snapshots, and compacted events from B2/S3.
+
+    Never deletes objects referenced by any catalog item (including items in Trash;
+    use ``empty-trash`` to purge trashed items). Skips unreferenced blobs newer than
+    *min_age_hours* to protect in-flight uploads on peer hosts.
+    """
+    s3 = client or S3Client(s3_config)
+    now_ms = _now_ms()
+    blob_cutoff_ms = now_ms - int(max(0.0, float(min_age_hours)) * 3_600_000)
+
+    with tempfile.TemporaryDirectory(prefix="eagle-s3-gc-") as tmpdir:
+        lib = S3EagleLibrary(s3_config, cache_dir=Path(tmpdir), client=s3)
+        lib.load(optimistic=False)
+
+        live_keys: set[str] = set()
+        for it in lib.items:
+            rec = lib.cloud_record(it.id)
+            if rec is None:
+                continue
+            if rec.media_key:
+                live_keys.add(rec.media_key)
+            if rec.thumb_key:
+                live_keys.add(rec.thumb_key)
+
+        orphan_blobs: list[tuple[str, int]] = []
+        skipped_young_blobs = 0
+        for sub in ("media/", "thumbs/"):
+            for entry in s3.list_objects(s3_config.full_key(sub)):
+                if entry.key in live_keys:
+                    continue
+                if min_age_hours > 0:
+                    lm_ms = _parse_iso_ts_ms(entry.last_modified)
+                    if lm_ms is not None and lm_ms > blob_cutoff_ms:
+                        skipped_young_blobs += 1
+                        continue
+                orphan_blobs.append((entry.key, entry.size))
+
+        # Old snapshots (always keep active snapshot + newest keep_snapshots)
+        active_snap = lib._snapshot_key
+        snap_last_event_key = ""
+        try:
+            raw_latest, _ = s3.get_bytes(s3_config.full_key("catalog/latest.json"))
+            latest_doc = json.loads(raw_latest.decode("utf-8"))
+            if isinstance(latest_doc, dict):
+                active_snap = str(latest_doc.get("snapshot_key") or active_snap)
+                snap_last_event_key = str(latest_doc.get("last_event_key") or "")
+        except (S3Error, ValueError, OSError):
+            pass
+
+        snap_prefix = s3_config.full_key("catalog/snapshot-")
+        snaps = sorted(
+            s3.list_objects(snap_prefix),
+            key=lambda e: e.key,
+            reverse=True,
+        )
+        keep_n = max(1, int(keep_snapshots))
+        kept_snap_keys = {e.key for e in snaps[:keep_n]}
+        if active_snap:
+            kept_snap_keys.add(active_snap)
+        old_snaps = [(e.key, e.size) for e in snaps if e.key not in kept_snap_keys]
+
+        # Old events strictly older than active snapshot's last_event_key minus safety margin
+        old_events: list[tuple[str, int]] = []
+        if active_snap and snap_last_event_key:
+            last_ev_ts = _event_ts_from_key(s3_config.rel_key(snap_last_event_key))
+            if last_ev_ts is not None:
+                ev_cutoff_ts = last_ev_ts - int(max(0.0, float(min_age_hours)) * 3_600_000)
+                # Ensure we never delete events inside the snapshot clock-skew window
+                ev_cutoff_ts = min(ev_cutoff_ts, last_ev_ts - 300_000)
+                for entry in s3.list_objects(s3_config.full_key("events/")):
+                    ev_ts = _event_ts_from_key(s3_config.rel_key(entry.key))
+                    if ev_ts is not None and ev_ts < ev_cutoff_ts and entry.key < snap_last_event_key:
+                        old_events.append((entry.key, entry.size))
+
+        reclaimed_bytes = (
+            sum(sz for _, sz in orphan_blobs)
+            + sum(sz for _, sz in old_snaps)
+            + sum(sz for _, sz in old_events)
+        )
+
+        errors: list[str] = []
+        deleted = 0
+        if not dry_run:
+            for key, _ in [*orphan_blobs, *old_snaps, *old_events]:
+                try:
+                    if s3.delete_object(key):
+                        deleted += 1
+                except S3Error as exc:
+                    errors.append(f"{key}: {exc}")
+
+        return {
+            "ok": not errors,
+            "dry_run": bool(dry_run),
+            "live_items": len(lib.items),
+            "orphan_blobs": len(orphan_blobs),
+            "skipped_young_blobs": skipped_young_blobs,
+            "old_snapshots": len(old_snaps),
+            "old_events": len(old_events),
+            "deleted_objects": deleted,
+            "reclaimed_bytes": reclaimed_bytes,
+            "sample_orphans": [k for k, _ in orphan_blobs[:10]],
+            "errors": errors[:20],
+        }
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="eagle-cloud",
@@ -487,6 +617,33 @@ def build_parser() -> argparse.ArgumentParser:
     exp.add_argument("dest_library", type=Path, help="Destination .library directory")
     exp.add_argument("--metadata-only", action="store_true", help="Export metadata + thumbs only (skip originals)")
     exp.add_argument("--workers", type=int, default=8, help="Parallel download threads (default: 8)")
+
+    et = sub.add_parser(
+        "empty-trash",
+        parents=[shared],
+        help="Permanently delete trashed items and their B2/S3 blobs",
+    )
+    et.add_argument(
+        "--older-than-days",
+        type=float,
+        default=30.0,
+        help="Only purge items trashed more than N days ago (0 = purge all trash; default: 30)",
+    )
+    et.add_argument("--dry-run", action="store_true", help="Report what would be purged without deleting")
+
+    gc = sub.add_parser(
+        "gc",
+        parents=[shared],
+        help="Remove unreferenced/superseded B2/S3 blobs, old snapshots, and compacted events",
+    )
+    gc.add_argument("--keep-snapshots", type=int, default=5, help="Number of newest snapshots to retain (default: 5)")
+    gc.add_argument(
+        "--min-age-hours",
+        type=float,
+        default=24.0,
+        help="Skip unreferenced blobs newer than N hours (protects in-flight uploads; default: 24)",
+    )
+    gc.add_argument("--dry-run", action="store_true", help="Report reclaimable objects without deleting")
     return p
 
 
@@ -637,6 +794,32 @@ def main(argv: list[str] | None = None) -> int:
             args.dest_library,
             metadata_only=bool(args.metadata_only),
             workers=args.workers,
+        )
+        _emit(res)
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "empty-trash":
+        settings = load_settings()
+        lib = S3EagleLibrary(
+            cfg,
+            cache_dir=settings.s3_cache_dir,
+            cache_bytes=settings.s3_cache_mb * 1024 * 1024,
+            thumb_cache_bytes=settings.s3_thumb_cache_mb * 1024 * 1024,
+        )
+        lib.load(optimistic=False)
+        res = lib.purge_trashed(
+            older_than_days=float(args.older_than_days),
+            dry_run=bool(args.dry_run),
+        )
+        _emit(res)
+        return 0 if res.get("ok") else 1
+
+    if args.cmd == "gc":
+        res = gc_s3_library(
+            cfg,
+            keep_snapshots=int(args.keep_snapshots),
+            min_age_hours=float(args.min_age_hours),
+            dry_run=bool(args.dry_run),
         )
         _emit(res)
         return 0 if res.get("ok") else 1

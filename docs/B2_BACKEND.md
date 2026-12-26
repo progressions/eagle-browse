@@ -78,6 +78,18 @@ Credentials can also be supplied via environment variables (`EAGLE_S3_ACCESS_KEY
    eagle-cloud export /path/to/Restored.library
    ```
 
+6. Trash purge and garbage collection (reclaim B2 storage):
+
+   ```bash
+   # Preview then purge soft-deleted items older than 30 days (use 0 for all trash)
+   eagle-cloud empty-trash --older-than-days 30 --dry-run
+   eagle-cloud empty-trash --older-than-days 30
+
+   # Remove superseded blobs (e.g. after overwrite crops), older snapshots, and compacted events
+   eagle-cloud gc --keep-snapshots 5 --min-age-hours 24 --dry-run
+   eagle-cloud gc --keep-snapshots 5 --min-age-hours 24
+   ```
+
 ## Direct intake from Eric (and Ginger)
 
 Because every host is an equal peer, `eagle-inbox-watch` works directly against

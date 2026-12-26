@@ -1008,6 +1008,7 @@ class S3EagleLibrary(EagleLibrary):
         *,
         trees_changed: bool,
         new_event_keys: list[str],
+        purged_ids: set[str] | None = None,
     ) -> None:
         with self._lock:
             rows = []
@@ -1054,9 +1055,15 @@ class S3EagleLibrary(EagleLibrary):
                 )
 
         now = _now_ms()
+        purge_list = sorted(purged_ids) if purged_ids else []
         with self._db_lock:
             conn = _open_state_db(self.cache.db_path)
             try:
+                if purge_list:
+                    conn.executemany(
+                        "DELETE FROM items WHERE item_id = ?",
+                        [(iid,) for iid in purge_list],
+                    )
                 if rows:
                     conn.executemany(
                         """
@@ -1226,6 +1233,7 @@ class S3EagleLibrary(EagleLibrary):
                 return ExternalChanges(changed=[], trees_changed=False, checked=len(entries))
 
             changed_ids: set[str] = set()
+            purged_ids: set[str] = set()
             trees_changed = False
             new_keys: list[str] = []
             inserted_any = False
@@ -1243,7 +1251,12 @@ class S3EagleLibrary(EagleLibrary):
 
                 with self._lock:
                     c_ids, t_chg, ins = self._apply_event_unlocked(ev)
-                    changed_ids.update(c_ids)
+                    if str(ev.get("op") or "") == "item_purge":
+                        purged_ids.update(c_ids)
+                        changed_ids.difference_update(c_ids)
+                    else:
+                        changed_ids.update(c_ids)
+                        purged_ids.difference_update(c_ids)
                     trees_changed = trees_changed or t_chg
                     inserted_any = inserted_any or ins
                     self._applied_events.add(entry.key)
@@ -1261,6 +1274,7 @@ class S3EagleLibrary(EagleLibrary):
                     changed_ids,
                     trees_changed=trees_changed,
                     new_event_keys=new_keys,
+                    purged_ids=purged_ids,
                 )
 
             if self._events_since_snapshot >= self.compact_threshold:
@@ -1270,7 +1284,7 @@ class S3EagleLibrary(EagleLibrary):
                     pass
 
             return ExternalChanges(
-                changed=sorted(changed_ids),
+                changed=sorted(changed_ids | purged_ids),
                 trees_changed=trees_changed,
                 checked=len(entries),
             )
@@ -1371,6 +1385,20 @@ class S3EagleLibrary(EagleLibrary):
                 it.is_deleted = bool(data.get("isDeleted", deleted))
                 it.modification_time = max(int(it.modification_time or 0), when_ms)
                 changed.add(iid)
+            return changed, trees_changed, inserted
+
+        if op == "item_purge":
+            drop = {str(i) for i in (ev.get("item_ids") or []) if i}
+            if drop:
+                kept: list[Item] = []
+                for it in self.items:
+                    if it.id in drop:
+                        self.items_by_id.pop(it.id, None)
+                        self._cloud_records.pop(it.id, None)
+                        changed.add(it.id)
+                    else:
+                        kept.append(it)
+                self.items = kept
             return changed, trees_changed, inserted
 
         if op == "item_rename":
@@ -1537,10 +1565,12 @@ class S3EagleLibrary(EagleLibrary):
                 _sort_items_newest(self.items)
             self._clear_derived_caches()
 
+        is_purge = str(payload.get("op") or "") == "item_purge"
         self._persist_incremental(
-            changed_ids,
+            set() if is_purge else changed_ids,
             trees_changed=trees_changed,
             new_event_keys=[event_key],
+            purged_ids=changed_ids if is_purge else None,
         )
 
         if self._events_since_snapshot >= self.compact_threshold:
@@ -2403,3 +2433,89 @@ class S3EagleLibrary(EagleLibrary):
             if not res.ok or not res.item_id:
                 raise WriteError(res.error or "Failed to upload extracted frame to B2")
             return self.items_by_id[res.item_id]
+
+    # ── Trash purge ───────────────────────────────────────────────────
+
+    def purge_trashed(
+        self,
+        *,
+        older_than_days: float = 30.0,
+        dry_run: bool = False,
+        compact: bool = True,
+    ) -> dict[str, Any]:
+        """Permanently delete soft-deleted items (and their B2 blobs) older than *older_than_days*.
+
+        Syncs latest events first so items recently restored on another peer are never purged.
+        """
+        self.refresh_changed_items()
+        now_ms = _now_ms()
+        cutoff_ms = now_ms - int(max(0.0, float(older_than_days)) * 86_400_000)
+
+        targets: list[tuple[Item, CloudRecord]] = []
+        skipped_recent = 0
+        with self._lock:
+            for it in self.items:
+                if not it.is_deleted:
+                    continue
+                stamp = int(it.modification_time or it.btime or 0)
+                if older_than_days > 0 and stamp > cutoff_ms:
+                    skipped_recent += 1
+                    continue
+                targets.append((it, self._cloud_records.get(it.id, CloudRecord())))
+
+        reclaimed_bytes = sum(int(it.size or 0) for it, _ in targets)
+        if dry_run or not targets:
+            return {
+                "ok": True,
+                "dry_run": bool(dry_run),
+                "older_than_days": older_than_days,
+                "purged_items": len(targets),
+                "skipped_recent_trash": skipped_recent,
+                "reclaimed_bytes": reclaimed_bytes,
+                "deleted_objects": 0,
+                "sample_ids": [it.id for it, _ in targets[:10]],
+            }
+
+        deleted_objects = 0
+        errors: list[str] = []
+        purged_ids: list[str] = []
+        for it, rec in targets:
+            item_ok = True
+            for key in (rec.media_key, rec.thumb_key):
+                if not key:
+                    continue
+                try:
+                    if self.s3.delete_object(key):
+                        deleted_objects += 1
+                except S3Error as exc:
+                    errors.append(f"{it.id} ({key}): {exc}")
+                    item_ok = False
+            if item_ok:
+                purged_ids.append(it.id)
+                try:
+                    if rec.media_key:
+                        p = self.cache.media.directory / self.cache.media_filename(it, rec.media_key)
+                        p.unlink(missing_ok=True)
+                    if rec.thumb_key:
+                        tp = self.cache.thumbs.directory / self.cache.thumb_filename(it, rec.thumb_key)
+                        tp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        snapshot_key = ""
+        if purged_ids:
+            self._publish_event({"op": "item_purge", "item_ids": purged_ids})
+            if compact:
+                snapshot_key = self.compact_snapshot()
+
+        return {
+            "ok": not errors,
+            "dry_run": False,
+            "older_than_days": older_than_days,
+            "purged_items": len(purged_ids),
+            "skipped_recent_trash": skipped_recent,
+            "reclaimed_bytes": reclaimed_bytes,
+            "deleted_objects": deleted_objects,
+            "snapshot_key": snapshot_key,
+            "errors": errors[:20],
+        }

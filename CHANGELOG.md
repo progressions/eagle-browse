@@ -7,6 +7,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.1.36] — 2026-12-26
+
+### Added
+
+- Add `eagle-cloud empty-trash [--older-than-days N] [--dry-run]` to permanently delete soft-deleted items and their B2/S3 media and thumbnail blobs (default: older than 30 days), propagate `item_purge` events to peers, and compact the catalog snapshot.
+- Add `eagle-cloud gc [--keep-snapshots N] [--min-age-hours H] [--dry-run]` to reclaim superseded/orphaned B2/S3 blobs (e.g., after overwrite crops), older snapshots, and compacted event logs safely.
+
 ## [0.1.35] — 2026-12-26
 
 ### Fixed

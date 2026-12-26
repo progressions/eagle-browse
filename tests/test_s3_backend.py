@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as _dt
 import hashlib
 import http.server
 import io
@@ -31,7 +32,7 @@ from s3_client import (
     parse_s3_uri,
 )
 from s3_library import S3EagleLibrary
-from s3_migrate import export_s3_to_local, migrate_local_to_s3, verify_s3_library
+from s3_migrate import export_s3_to_local, gc_s3_library, migrate_local_to_s3, verify_s3_library
 from write import atomic_write_json
 
 
@@ -138,11 +139,13 @@ class _MockS3Handler(http.server.BaseHTTPRequestHandler):
             ET.SubElement(root, "IsTruncated").text = "true" if truncated else "false"
             if next_tok:
                 ET.SubElement(root, "NextContinuationToken").text = next_tok
+            now_iso = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
             for k, (data, _, etag) in entries:
                 c = ET.SubElement(root, "Contents")
                 ET.SubElement(c, "Key").text = k
                 ET.SubElement(c, "Size").text = str(len(data))
                 ET.SubElement(c, "ETag").text = f'"{etag}"'
+                ET.SubElement(c, "LastModified").text = now_iso
             self._send_xml(200, ET.tostring(root, encoding="unicode"))
             return
 
@@ -781,6 +784,103 @@ class S3MigrateAndExportTests(unittest.TestCase):
             self.assertIsNotNone(it1.thumb)
             assert it1.thumb is not None
             self.assertTrue(it1.thumb.is_file())
+
+    def test_purge_trashed_and_gc_reclaim_b2_storage(self) -> None:
+        with _MockS3Server() as srv, tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = srv.config()
+
+            ginger = S3EagleLibrary(cfg, cache_dir=root / "cache-ginger", client_id="ginger")
+            ginger.load(optimistic=False)
+            jack = S3EagleLibrary(cfg, cache_dir=root / "cache-jack", client_id="jack")
+            jack.load(optimistic=False)
+
+            p1 = root / "keep.png"
+            p2 = root / "trash_me.png"
+            p1.write_bytes(_make_png(32, 32, (20, 180, 90)))
+            p2.write_bytes(_make_png(24, 24, (200, 40, 40)))
+
+            r1 = ginger.import_path(p1, tags=["keep"])
+            r2 = ginger.import_path(p2, tags=["trash"])
+            self.assertTrue(r1.ok and r2.ok)
+            assert r1.item_id and r2.item_id
+
+            rec2 = ginger.cloud_record(r2.item_id)
+            assert rec2 is not None
+            trash_media_key = rec2.media_key
+            trash_thumb_key = rec2.thumb_key
+            self.assertIn(("test-eagle", trash_media_key), srv.state.objects)
+            self.assertIn(("test-eagle", trash_thumb_key), srv.state.objects)
+
+            # Soft-delete item 2 and sync to peer Jack
+            ginger.set_items_deleted([r2.item_id], deleted=True)
+            jack.refresh_changed_items()
+            self.assertTrue(jack.items_by_id[r2.item_id].is_deleted)
+
+            # 1. Default 30-day retention skips freshly trashed item
+            skip_res = ginger.purge_trashed(older_than_days=30.0)
+            self.assertTrue(skip_res["ok"])
+            self.assertEqual(skip_res["purged_items"], 0)
+            self.assertEqual(skip_res["skipped_recent_trash"], 1)
+            self.assertIn(("test-eagle", trash_media_key), srv.state.objects)
+
+            # 2. Dry-run reports purge without removing objects
+            dry_res = ginger.purge_trashed(older_than_days=0.0, dry_run=True)
+            self.assertTrue(dry_res["ok"])
+            self.assertEqual(dry_res["purged_items"], 1)
+            self.assertIn(("test-eagle", trash_media_key), srv.state.objects)
+
+            # 3. Real purge deletes B2 blobs, compacts snapshot, and propagates to peers
+            purge_res = ginger.purge_trashed(older_than_days=0.0, dry_run=False, compact=True)
+            self.assertTrue(purge_res["ok"], purge_res)
+            self.assertEqual(purge_res["purged_items"], 1)
+            self.assertEqual(purge_res["deleted_objects"], 2)
+            self.assertNotIn(("test-eagle", trash_media_key), srv.state.objects)
+            self.assertNotIn(("test-eagle", trash_thumb_key), srv.state.objects)
+            self.assertNotIn(r2.item_id, ginger.items_by_id)
+
+            # Peer Jack replays item_purge and drops item from memory + local SQLite
+            jack.refresh_changed_items()
+            self.assertNotIn(r2.item_id, jack.items_by_id)
+            self.assertEqual(len(jack.items), 1)
+            jack_warm = S3EagleLibrary(cfg, cache_dir=root / "cache-jack", client_id="jack")
+            jack_warm.load(optimistic=True)
+            self.assertNotIn(r2.item_id, jack_warm.items_by_id)
+
+            # 4. Overwrite crop creates a superseded media/ key + second snapshot
+            from crop import CropRect
+
+            old_rec1 = ginger.cloud_record(r1.item_id)
+            assert old_rec1 is not None
+            old_media_key = old_rec1.media_key
+            ginger.crop_image(ginger.items_by_id[r1.item_id], CropRect(0, 0, 16, 16), mode="overwrite")
+            new_rec1 = ginger.cloud_record(r1.item_id)
+            assert new_rec1 is not None
+            self.assertNotEqual(old_media_key, new_rec1.media_key)
+            self.assertIn(("test-eagle", old_media_key), srv.state.objects)
+            ginger.compact_snapshot()
+
+            # GC with 24h guard protects young unreferenced blob
+            gc_guarded = gc_s3_library(cfg, keep_snapshots=1, min_age_hours=24.0, dry_run=True)
+            self.assertTrue(gc_guarded["ok"], gc_guarded)
+            self.assertGreaterEqual(gc_guarded["skipped_young_blobs"], 1)
+            self.assertEqual(gc_guarded["orphan_blobs"], 0)
+            self.assertGreaterEqual(gc_guarded["old_snapshots"], 1)
+
+            # GC with min_age_hours=0 reclaims superseded blob + older snapshots
+            gc_real = gc_s3_library(cfg, keep_snapshots=1, min_age_hours=0.0, dry_run=False)
+            self.assertTrue(gc_real["ok"], gc_real)
+            self.assertGreaterEqual(gc_real["orphan_blobs"], 1)
+            self.assertGreaterEqual(gc_real["old_snapshots"], 1)
+            self.assertNotIn(("test-eagle", old_media_key), srv.state.objects)
+            self.assertIn(("test-eagle", new_rec1.media_key), srv.state.objects)
+
+            # Catalog parity stays 100% clean after purge + GC
+            ver = verify_s3_library(cfg)
+            self.assertTrue(ver["ok"], ver)
+            self.assertEqual(ver["catalog_items"], 1)
+            self.assertEqual(ver["missing_media"], 0)
+            self.assertEqual(ver["missing_thumbs"], 0)
 
 
 if __name__ == "__main__":
