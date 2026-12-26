@@ -9152,9 +9152,36 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         self._record_view_change(before)
         return True
 
-    def _open_inline_video(self, item: Item) -> None:
+    def _open_inline_video(self, item: Item, *, local_path: Path | None = None) -> None:
         """Play a video in the center pane (Gtk.Video)."""
-        cached_path = self.library.cached_local_media(item)
+        cached_path = local_path if local_path is not None else self.library.cached_local_media(item)
+        if cached_path is None and getattr(self.library, "is_s3", False):
+            if not self.library.has_media(item):
+                self._toast(f"Missing file: {item.display_name}")
+                return
+            self._stop_inline_video()
+            load_gen = self._viewer_load_gen
+            self._toast(f"Loading {item.display_name}…")
+            if self.is_viewer_open():
+                self.viewer_title.set_text(f"Loading {item.display_name}…")
+
+            def work() -> None:
+                lp = self.library.ensure_local_media(item)
+
+                def apply() -> bool:
+                    if self._shutdown.is_set() or load_gen != self._viewer_load_gen:
+                        return False
+                    if lp is None or not lp.is_file():
+                        self._toast(f"Could not load video: {item.display_name}")
+                        return False
+                    self._open_inline_video(item, local_path=lp)
+                    return False
+
+                self._ui_idle(apply)
+
+            threading.Thread(target=work, name="eagle-video-fetch", daemon=True).start()
+            return
+
         stream_url = self.library.media_url_for(item) if cached_path is None else None
         if cached_path is None and stream_url is None:
             self._toast(f"Missing file: {item.path}")

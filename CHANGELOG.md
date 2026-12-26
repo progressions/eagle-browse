@@ -7,6 +7,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.1.35] — 2026-12-26
+
+### Fixed
+
+- Hydrate Backblaze B2 videos into the bounded local LRU cache before opening `Gtk.Video` + `mpv`, eliminating choppy WAN GVFS HTTPS playback and double-streaming while keeping disk bounded.
+
 ## [0.1.34] — 2026-12-26
 
 ### Fixed
