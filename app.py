@@ -5146,7 +5146,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
             if errors:
                 self._toast(errors[0])
 
-        self._with_local_media(videos, run_crop, label="Downloading video")
+        self._with_local_media(videos, on_ready=run_crop, label="Downloading video")
 
     def open_crop_dialog(self) -> None:
         """Open the crop editor for the focused image or audio file."""
@@ -5226,7 +5226,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
             if win is None:
                 self._picker_blocking = False
 
-        self._with_local_media([item], launch, label="Downloading for crop")
+        self._with_local_media([item], on_ready=launch, label="Downloading for crop")
 
     def _build_integrations_menu_button(self) -> Gtk.MenuButton:
         """Toolbar menu: Upscale / bust / wardrobe / flat-lay / Make more / Edit (#477/#483/#503/#510)."""

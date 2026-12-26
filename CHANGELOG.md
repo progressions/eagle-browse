@@ -7,6 +7,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.1.34] — 2026-12-26
+
+### Fixed
+
+- Pass `on_ready=` as a keyword argument to `_with_local_media` in `open_crop_dialog` and `crop_selected_videos_916` so pressing `x` opens the crop dialog in B2 mode.
+
 ## [0.1.33] — 2026-12-26
 
 ### Added
