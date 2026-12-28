@@ -93,7 +93,14 @@ from upscale_queue import (  # noqa: E402
     post_upscale,
 )
 from clip_editor_hand import clip_editor_argv, media_flag  # noqa: E402
-from shutdown_gate import wrap_idle_callback  # noqa: E402
+from shutdown_gate import (  # noqa: E402
+    attach_gui_log_file,
+    gui_log,
+    pick_live_window,
+    reap_stale_windows,
+    window_is_live,
+    wrap_idle_callback,
+)
 from thumb_cache import (  # noqa: E402
     DEFAULT_BYTE_BUDGET,
     ThumbTextureCache,
@@ -479,9 +486,13 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         self._toast_overlay = Adw.ToastOverlay()
         self.set_content(self._toast_overlay)
         self._library_ready = False
+        self._ever_mapped = False
+        self._map_watchdog_id = 0
         # Super+W (killactive) / window close must quit the process, not leave
         # a headless instance with a ThreadPoolExecutor alive.
+        self.connect("map", self._on_window_mapped)
         self.connect("close-request", self._on_window_close_request)
+        self.connect("destroy", self._on_window_destroyed)
         # Coming back from a terminal (eagle-api) or another app: re-check disk
         self.connect("notify::is-active", self._on_window_active_changed)
 
@@ -2165,6 +2176,12 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
             except Exception:  # noqa: BLE001
                 pass
             self._scroll_restore_source = 0
+        if getattr(self, "_map_watchdog_id", 0):
+            try:
+                GLib.source_remove(self._map_watchdog_id)
+            except Exception:  # noqa: BLE001
+                pass
+            self._map_watchdog_id = 0
         try:
             _thumb_executor.shutdown(wait=False, cancel_futures=True)
         except TypeError:
@@ -2176,6 +2193,66 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         except Exception:  # noqa: BLE001
             pass
         self._query_worker.shutdown(wait=False)
+
+    def _arm_map_watchdog(self, timeout_s: int = 8) -> None:
+        """Exit cleanly if the compositor never maps this window after launch.
+
+        Prevents a failed Vulkan/Wayland surface allocation from leaving a
+        windowless primary instance squatting on the D-Bus single-instance name.
+        """
+        if self._ever_mapped or self._shutdown.is_set():
+            return
+        if self._map_watchdog_id:
+            try:
+                GLib.source_remove(self._map_watchdog_id)
+            except Exception:  # noqa: BLE001
+                pass
+            self._map_watchdog_id = 0
+
+        def _check_mapped() -> bool:
+            self._map_watchdog_id = 0
+            if self._ever_mapped or self._shutdown.is_set() or window_is_live(self):
+                return False
+            vis = False
+            mapped = False
+            try:
+                vis = bool(self.get_visible())
+                mapped = bool(self.get_mapped())
+            except Exception:  # noqa: BLE001
+                pass
+            gui_log(
+                f"startup map watchdog fired after {timeout_s}s "
+                f"(visible={vis}, mapped={mapped}, renderer={os.environ.get('GSK_RENDERER', '')}); "
+                "quitting windowless instance"
+            )
+            self._shutdown_background()
+            app = self.get_application()
+            try:
+                self.destroy()
+            except Exception:  # noqa: BLE001
+                pass
+            if app is not None and pick_live_window(app) is None:
+                GLib.idle_add(app.quit)
+            return False
+
+        self._map_watchdog_id = GLib.timeout_add_seconds(timeout_s, _check_mapped)
+
+    def _on_window_mapped(self, *_args) -> None:
+        self._ever_mapped = True
+        if self._map_watchdog_id:
+            try:
+                GLib.source_remove(self._map_watchdog_id)
+            except Exception:  # noqa: BLE001
+                pass
+            self._map_watchdog_id = 0
+        gui_log(f"window mapped (renderer={os.environ.get('GSK_RENDERER', '')})")
+
+    def _on_window_destroyed(self, *_args) -> None:
+        """Fallback cleanup if the compositor destroys the window without close-request."""
+        self._shutdown_background()
+        app = self.get_application()
+        if app is not None and pick_live_window(app) is None:
+            GLib.idle_add(app.quit)
 
     def _on_window_close_request(self, *_args) -> bool:
         """Window closed (including Hyprland Super+W killactive)."""
@@ -10801,17 +10878,28 @@ class EagleBrowseApp(Adw.Application):
             pass
 
     def _on_activate(self, app: Adw.Application) -> None:
-        win = self.props.active_window
+        win = pick_live_window(self)
         if win is not None:
+            gui_log("activate: presenting existing mapped window")
             win.present()
             return
-        # No active window: either first launch, or a zombie process after a
-        # compositor kill left us running. Show chrome immediately; the
+        reaped = reap_stale_windows(self, logger=gui_log)
+        if reaped:
+            gui_log(f"activate: reaped {reaped} unmapped window(s); creating fresh window")
+        # No live window: either first launch, or a stale unmapped window was
+        # reaped after a compositor/Vulkan hiccup. Show chrome immediately; the
         # library scan runs in a background thread (see _start_library_load).
         preloaded = self._preloaded
         self._preloaded = None
-        window = EagleBrowseWindow(app, self.library, preloaded=preloaded)
-        window.present()
+        try:
+            window = EagleBrowseWindow(app, self.library, preloaded=preloaded)
+            window.present()
+            window._arm_map_watchdog()
+        except Exception as exc:  # noqa: BLE001
+            gui_log(f"activate failed: {exc!r}")
+            reap_stale_windows(self, logger=gui_log)
+            GLib.idle_add(self.quit)
+            raise
 
 
 def _start_preload(
@@ -10842,6 +10930,7 @@ def main(argv: list[str] | None = None) -> int:
         help=f"Path to .library directory, http(s):// server URL, or s3:///b2:// bucket URI (default: {DEFAULT_LIBRARY_SPEC})",
     )
     args = parser.parse_args(argv)
+    attach_gui_log_file()
 
     target: str | Path = (
         args.library.strip()
@@ -10852,7 +10941,8 @@ def main(argv: list[str] | None = None) -> int:
     # Overlap SQLite snapshot load with GTK4/Libadwaita initialization.
     preloaded = _start_preload(library)
 
-    configure_gsk_renderer()
+    renderer = configure_gsk_renderer()
+    gui_log(f"launch target={target} renderer={renderer}")
     Adw.init()
     from theme import apply_omarchy_theme  # noqa: PLC0415
 

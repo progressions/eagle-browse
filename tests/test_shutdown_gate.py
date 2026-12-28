@@ -1,11 +1,52 @@
-"""Shutdown gate for worker → UI idle callbacks (#525)."""
+"""Shutdown gate, single-instance window liveness, and GUI log tests (#525)."""
 
 from __future__ import annotations
 
+import tempfile
 import threading
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 
-from shutdown_gate import wrap_idle_callback
+from shutdown_gate import (
+    attach_gui_log_file,
+    gui_log,
+    pick_live_window,
+    reap_stale_windows,
+    window_is_live,
+    wrap_idle_callback,
+)
+
+
+class _FakeWindow:
+    def __init__(self, *, visible: bool, mapped: bool) -> None:
+        self._visible = visible
+        self._mapped = mapped
+        self.shutdown_called = False
+        self.destroyed = False
+
+    def get_visible(self) -> bool:
+        return self._visible
+
+    def get_mapped(self) -> bool:
+        return self._mapped
+
+    def _shutdown_background(self) -> None:
+        self.shutdown_called = True
+
+    def destroy(self) -> None:
+        self.destroyed = True
+        self._visible = False
+        self._mapped = False
+
+
+class _FakeApp:
+    def __init__(self, windows: list[_FakeWindow], active: _FakeWindow | None = None) -> None:
+        self._windows = list(windows)
+        self.props = SimpleNamespace(active_window=active if active is not None else (windows[0] if windows else None))
+
+    def get_windows(self) -> list[_FakeWindow]:
+        return list(self._windows)
 
 
 class ShutdownGateTest(unittest.TestCase):
@@ -34,3 +75,48 @@ class ShutdownGateTest(unittest.TestCase):
 
         wrap_idle_callback(ev, cb)(3, "x")
         self.assertEqual(seen, [(3, "x")])
+
+    def test_window_liveness_requires_visible_and_mapped(self) -> None:
+        self.assertFalse(window_is_live(None))
+        self.assertFalse(window_is_live(_FakeWindow(visible=True, mapped=False)))
+        self.assertFalse(window_is_live(_FakeWindow(visible=False, mapped=True)))
+        self.assertTrue(window_is_live(_FakeWindow(visible=True, mapped=True)))
+
+    def test_pick_live_window_ignores_unmapped_active_window(self) -> None:
+        stale = _FakeWindow(visible=True, mapped=False)
+        live = _FakeWindow(visible=True, mapped=True)
+
+        app_only_stale = _FakeApp([stale], active=stale)
+        self.assertIsNone(pick_live_window(app_only_stale))
+
+        app_mixed = _FakeApp([stale, live], active=stale)
+        self.assertIs(pick_live_window(app_mixed), live)
+
+    def test_reap_stale_windows_destroys_only_unmapped(self) -> None:
+        stale = _FakeWindow(visible=True, mapped=False)
+        live = _FakeWindow(visible=True, mapped=True)
+        app = _FakeApp([stale, live], active=stale)
+        logged: list[str] = []
+
+        reaped = reap_stale_windows(app, logger=logged.append)
+        self.assertEqual(reaped, 1)
+        self.assertTrue(stale.shutdown_called)
+        self.assertTrue(stale.destroyed)
+        self.assertFalse(live.shutdown_called)
+        self.assertFalse(live.destroyed)
+        self.assertEqual(len(logged), 1)
+
+    def test_attach_gui_log_file_writes_and_rotates(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "gui.log"
+            log_path.write_text("x" * 200, encoding="utf-8")
+            attached = attach_gui_log_file(
+                log_path,
+                max_bytes=100,
+                redirect_devnull_stderr=False,
+            )
+            self.assertEqual(attached, log_path)
+            self.assertTrue((Path(tmp) / "gui.log.1").is_file())
+            gui_log("hello watchdog", log_path=log_path)
+            text = log_path.read_text(encoding="utf-8")
+            self.assertIn("hello watchdog", text)

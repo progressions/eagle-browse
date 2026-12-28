@@ -7,6 +7,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.1.37] — 2026-12-27
+
+### Fixed
+
+- Prevent windowless primary `eagle-browse` instances from blocking future launches: `_on_activate` now ignores and reaps unmapped/invisible windows instead of calling `present()` on them, a startup map watchdog exits cleanly if a window never maps within 8 seconds, and `destroy` triggers fallback shutdown/quit.
+- Write GUI startup/lifecycle diagnostics and uncaught tracebacks (plus `stderr` when launched with `/dev/null` under `uwsm-app`) to `~/.local/state/eagle-browse/gui.log`.
+
 ## [0.1.36] — 2026-12-26
 
 ### Added
