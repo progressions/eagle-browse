@@ -7,6 +7,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.1.40] — 2026-12-28
+
+### Changed
+
+- Accelerate `S3EagleLibrary.refresh_changed_items()` catch-up: when a peer is behind by `>= 30` events and a newer compacted snapshot exists in `catalog/latest.json`, jump straight to the compacted snapshot (~1.5s) instead of replaying hundreds of individual event JSONs serially, and fetch remaining tail events concurrently.
+
 ## [0.1.39] — 2026-12-28
 
 ### Fixed

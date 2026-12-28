@@ -898,6 +898,57 @@ class S3MigrateAndExportTests(unittest.TestCase):
             self.assertEqual(ver["missing_media"], 0)
             self.assertEqual(ver["missing_thumbs"], 0)
 
+    def test_snapshot_jump_and_parallel_tail_catchup(self) -> None:
+        with _MockS3Server() as srv, tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = srv.config()
+
+            ginger = S3EagleLibrary(cfg, cache_dir=root / "cache-ginger", client_id="ginger")
+            ginger.load(optimistic=False)
+            p0 = root / "init.png"
+            p0.write_bytes(_make_png(16, 16, (10, 20, 30)))
+            r0 = ginger.import_path(p0, tags=["initial"])
+            assert r0.item_id
+            ginger.compact_snapshot()
+
+            # Peer starts at snapshot 1 with low snapshot_jump_threshold
+            mobile = S3EagleLibrary(cfg, cache_dir=root / "cache-mobile", client_id="mobile")
+            mobile.snapshot_jump_threshold = 3
+            mobile.load(optimistic=False)
+            self.assertEqual(len(mobile.items), 1)
+            old_snap = mobile._snapshot_key
+
+            # Ginger makes 4 mutations + compacts to snapshot 2, then adds 2 tail events
+            p1 = root / "new1.png"
+            p1.write_bytes(_make_png(20, 20, (50, 60, 70)))
+            r1 = ginger.import_path(p1, tags=["fresh"])
+            assert r1.item_id
+            ginger.update_item(r0.item_id, star=5)
+            sf = ginger.create_smart_folder("Fresh SF", conditions=[])
+            ginger.compact_snapshot()
+
+            # Tail events appended AFTER snapshot 2
+            ginger.update_item(r1.item_id, add_tags=["post-snap-tail-1"])
+            ginger.update_item(r1.item_id, add_tags=["post-snap-tail-2"])
+
+            # Clear request log and refresh mobile -> should jump directly to snapshot 2
+            srv.state.requests.clear()
+            ext = mobile.refresh_changed_items()
+            self.assertNotEqual(mobile._snapshot_key, old_snap)
+            self.assertIn(r0.item_id, ext.changed)
+            self.assertIn(r1.item_id, ext.changed)
+            self.assertTrue(ext.trees_changed)
+            self.assertIn(sf.id, mobile.smart_folders_by_id)
+            self.assertEqual(mobile.items_by_id[r0.item_id].star, 5)
+            self.assertIn("post-snap-tail-1", mobile.items_by_id[r1.item_id].tags)
+            self.assertIn("post-snap-tail-2", mobile.items_by_id[r1.item_id].tags)
+
+            # Verify it downloaded the compacted snapshot and only the 2 post-snapshot events (not all 5+ events)
+            event_gets = [k for (op, k) in srv.state.requests if op == "GET" and "/events/" in k]
+            snap_gets = [k for (op, k) in srv.state.requests if op == "GET" and "/catalog/snapshot-" in k]
+            self.assertEqual(len(snap_gets), 1)
+            self.assertEqual(len(event_gets), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

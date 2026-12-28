@@ -15,6 +15,7 @@ LRU caches for thumbnails and originals under ``~/.cache/eagle-browse/s3/``.
 
 from __future__ import annotations
 
+import concurrent.futures
 import gzip
 import hashlib
 import json
@@ -812,6 +813,8 @@ class S3EagleLibrary(EagleLibrary):
         self.library_name: str = s3_config.bucket
         self.client_id = client_id or _client_slug()
         self.compact_threshold = max(10, int(compact_threshold))
+        self.snapshot_jump_threshold = 30
+        self.event_fetch_workers = 8
 
         croot = (
             Path(cache_dir).expanduser()
@@ -1220,6 +1223,146 @@ class S3EagleLibrary(EagleLibrary):
         lookback_ts = max(0, ts - _CLOCK_SKEW_LOOKBACK_MS)
         return self.s3_config.full_key(f"events/{lookback_ts:013d}")
 
+    @staticmethod
+    def _item_diff_sig(it: Item) -> tuple[Any, ...]:
+        return (
+            it.modification_time,
+            it.name,
+            it.ext,
+            tuple(it.tags),
+            tuple(it.folders),
+            it.star,
+            it.annotation,
+            it.is_deleted,
+            it.size,
+            it.width,
+            it.height,
+            it.duration,
+        )
+
+    def _try_snapshot_jump_unlocked(self) -> tuple[set[str], set[str], bool] | None:
+        """Fast-forward directly to a newer compacted snapshot instead of replaying hundreds of events.
+
+        Caller must hold ``self._sync_lock``. Returns ``(changed_ids, purged_ids, trees_changed)``
+        if a jump occurred, or ``None`` if no newer snapshot is available.
+        """
+        try:
+            raw_latest, latest_etag = self.s3.get_bytes(self._latest_key())
+            latest_data = json.loads(raw_latest.decode("utf-8"))
+        except (S3Error, ValueError, OSError):
+            return None
+        if not isinstance(latest_data, dict):
+            return None
+        snapshot_key = str(latest_data.get("snapshot_key") or "")
+        if not snapshot_key or snapshot_key == self._snapshot_key:
+            return None
+        if latest_etag and latest_etag == self._latest_etag:
+            return None
+
+        try:
+            raw_snap, _ = self.s3.get_bytes(
+                snapshot_key, timeout=max(self.s3_config.timeout_s, 60.0)
+            )
+            if snapshot_key.endswith(".gz"):
+                raw_snap = gzip.decompress(raw_snap)
+            snap = json.loads(raw_snap.decode("utf-8"))
+        except (S3Error, ValueError, OSError):
+            return None
+        if not isinstance(snap, dict):
+            return None
+
+        lib_name = str(snap.get("library_name") or latest_data.get("library_name") or self.library_name)
+        raw_folders = list(snap.get("folders") or [])
+        raw_smart = list(snap.get("smart_folders") or [])
+        last_event_key = str(snap.get("last_event_key") or latest_data.get("last_event_key") or "")
+        recent_keys = [str(k) for k in (snap.get("recent_event_keys") or []) if k]
+
+        items: list[Item] = []
+        items_by_id: dict[str, Item] = {}
+        cloud_records: dict[str, CloudRecord] = {}
+        for raw_it in snap.get("items") or []:
+            try:
+                it, rec = _cloud_dict_to_item(raw_it)
+            except (KeyError, TypeError, ValueError):
+                continue
+            items.append(it)
+            items_by_id[it.id] = it
+            cloud_records[it.id] = rec
+        _sort_items_newest(items)
+
+        with self._lock:
+            old_by_id = self.items_by_id
+            changed_ids: set[str] = set()
+            for iid, new_it in items_by_id.items():
+                old_it = old_by_id.get(iid)
+                if old_it is None or self._item_diff_sig(old_it) != self._item_diff_sig(new_it):
+                    changed_ids.add(iid)
+            purged_ids = set(old_by_id.keys()) - set(items_by_id.keys())
+            trees_changed = (
+                raw_folders != self._raw_folders or raw_smart != self._raw_smart_folders
+            )
+
+            self.library_name = lib_name
+            self._snapshot_key = snapshot_key
+            self._last_event_key = last_event_key
+            self._latest_etag = latest_etag
+            self._events_since_snapshot = 0
+            self._applied_events = set(recent_keys)
+            if last_event_key:
+                self._applied_events.add(last_event_key)
+            self._apply_trees_unlocked(raw_folders, raw_smart)
+            self.items = items
+            self.items_by_id = items_by_id
+            self._cloud_records = cloud_records
+            self._clear_derived_caches()
+
+        self._save_full_local_db()
+        return changed_ids, purged_ids, trees_changed
+
+    def _fetch_events_parallel(
+        self,
+        entries: list[Any],
+        *,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> dict[str, dict[str, Any]]:
+        """Download unseen event JSON objects concurrently (up to ``event_fetch_workers``)."""
+        if not entries:
+            return {}
+
+        def _get_one(key: str) -> dict[str, Any] | None:
+            if cancelled is not None and cancelled():
+                return None
+            try:
+                raw_ev, _ = self.s3.get_bytes(key)
+                ev = json.loads(raw_ev.decode("utf-8"))
+            except (S3NotFound, json.JSONDecodeError, UnicodeDecodeError):
+                return None
+            return ev if isinstance(ev, dict) else None
+
+        if len(entries) == 1 or self.event_fetch_workers <= 1:
+            out: dict[str, dict[str, Any]] = {}
+            for entry in entries:
+                if cancelled is not None and cancelled():
+                    break
+                ev = _get_one(entry.key)
+                if ev is not None:
+                    out[entry.key] = ev
+            return out
+
+        workers = min(max(1, int(self.event_fetch_workers)), len(entries))
+        out = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {pool.submit(_get_one, e.key): e.key for e in entries}
+            for fut in concurrent.futures.as_completed(futs):
+                key = futs[fut]
+                try:
+                    ev = fut.result()
+                except Exception:  # noqa: BLE001
+                    ev = None
+                if ev is not None:
+                    out[key] = ev
+        return out
+
     def refresh_changed_items(
         self,
         *,
@@ -1242,18 +1385,39 @@ class S3EagleLibrary(EagleLibrary):
             changed_ids: set[str] = set()
             purged_ids: set[str] = set()
             trees_changed = False
+            checked = len(entries)
+
+            # Fast path: if many events accumulated and a newer compacted snapshot
+            # exists, jump directly to that snapshot (~1.5s) instead of fetching
+            # hundreds of individual event JSON objects.
+            if len(unseen) >= self.snapshot_jump_threshold:
+                jumped = self._try_snapshot_jump_unlocked()
+                if jumped is not None:
+                    j_chg, j_purged, j_trees = jumped
+                    changed_ids.update(j_chg)
+                    purged_ids.update(j_purged)
+                    trees_changed = trees_changed or j_trees
+                    if cancelled is not None and cancelled():
+                        return ExternalChanges(
+                            changed=sorted(changed_ids | purged_ids),
+                            trees_changed=trees_changed,
+                            checked=checked,
+                        )
+                    # Re-list only the small tail after the jumped snapshot
+                    start_after = self._event_list_start_after()
+                    entries = list(self.s3.list_objects(prefix, start_after=start_after))
+                    unseen = [e for e in entries if e.key not in self._applied_events]
+                    checked += len(entries)
+
             new_keys: list[str] = []
             inserted_any = False
 
+            fetched = self._fetch_events_parallel(unseen, cancelled=cancelled)
             for entry in unseen:
                 if cancelled is not None and cancelled():
                     break
-                try:
-                    raw_ev, _ = self.s3.get_bytes(entry.key)
-                    ev = json.loads(raw_ev.decode("utf-8"))
-                except (S3NotFound, json.JSONDecodeError, UnicodeDecodeError):
-                    continue
-                if not isinstance(ev, dict):
+                ev = fetched.get(entry.key)
+                if ev is None:
                     continue
 
                 with self._lock:
@@ -1293,7 +1457,7 @@ class S3EagleLibrary(EagleLibrary):
             return ExternalChanges(
                 changed=sorted(changed_ids | purged_ids),
                 trees_changed=trees_changed,
-                checked=len(entries),
+                checked=checked,
             )
 
     def scan_new_items(self) -> list[Item]:
