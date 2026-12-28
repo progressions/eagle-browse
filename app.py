@@ -930,7 +930,9 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         grid_focus.connect("enter", lambda *_: self._set_grid_focus(True))
         grid_focus.connect("leave", lambda *_: self._set_grid_focus(False))
         self.grid.add_controller(grid_focus)
-        # Also track clicks that focus the grid
+        self._grid_focus_ctrl = grid_focus
+        # Also track clicks that focus the grid (checking descendant focus so
+        # focusing a GtkListItemWidget tile does not clear _grid_has_focus).
         self.grid.connect("notify::has-focus", self._on_grid_has_focus_notify)
 
         # Click empty grid space (no thumb) → drop the current selection.
@@ -1007,6 +1009,13 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
             self._rebuild_set_counts(force=True)
             self._populate_sidebar(select_current=True)
             self.refresh_items()
+            if (
+                not self._focus_is_search(self.get_focus())
+                and not self._focus_is_sidebar(self.get_focus())
+                and not self.is_viewer_open()
+            ):
+                self.focus_grid()
+                GLib.idle_add(self._idle_grab_focus, self.grid)
             self._start_inbox_watch()
             self._start_external_change_watch()
             if getattr(self.library, "loaded_optimistically", False):
@@ -3567,7 +3576,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         self._set_grid_scroll_value(scroll)
 
     def _on_grid_has_focus_notify(self, *_args) -> None:
-        self._set_grid_focus(self.grid.has_focus())
+        self._set_grid_focus(self._focus_is_grid())
 
     def refresh_items(
         self,
@@ -10206,6 +10215,21 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
     def _focus_is_sidebar(self, focus) -> bool:
         return self._widget_is_in(focus, getattr(self, "folder_list", None))
 
+    def _focus_is_grid(self, focus=None) -> bool:
+        """True when *focus* is the asset GridView or any tile descendant inside it."""
+        if focus is None:
+            focus = self.get_focus()
+        if self._widget_is_in(focus, getattr(self, "grid", None)):
+            return True
+        ctrl = getattr(self, "_grid_focus_ctrl", None)
+        if ctrl is not None:
+            try:
+                if bool(ctrl.contains_focus()):
+                    return True
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
     def _key_context(self) -> tuple[Any, ...]:
         """Context in which a pending multi-key command is valid."""
         return (
@@ -10707,15 +10731,21 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
             self._jump_to_view_edge(last=True)
             return True
 
-        # Inline viewer: left/right step images in current view
+        # Inline viewer: h/j/k/l and arrows step images in current view
         if self.is_viewer_open() and not in_search and not in_sidebar:
             if keyval in (Gdk.KEY_Right, Gdk.KEY_KP_Right) or (
-                keyval in (Gdk.KEY_l, Gdk.KEY_L) and not ctrl
+                keyval in (Gdk.KEY_l, Gdk.KEY_L, Gdk.KEY_j, Gdk.KEY_J)
+                and not ctrl
+                and not alt
+                and not super_mod
             ):
                 self.viewer_navigate(+1)
                 return True
             if keyval in (Gdk.KEY_Left, Gdk.KEY_KP_Left) or (
-                keyval in (Gdk.KEY_h, Gdk.KEY_H) and not ctrl
+                keyval in (Gdk.KEY_h, Gdk.KEY_H, Gdk.KEY_k, Gdk.KEY_K)
+                and not ctrl
+                and not alt
+                and not super_mod
             ):
                 self.viewer_navigate(-1)
                 return True
@@ -10727,10 +10757,41 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
                     self.viewer_navigate(-1)
                 return True
 
-        # Grid movement is intentionally scoped to the asset grid. Sidebar,
-        # inspector, and filter controls keep their native/dedicated commands.
-        if not self._grid_has_focus:
-            return False
+        # Grid movement:
+        # - Arrow keys stay scoped to the asset grid so sidebar, dropdowns, and
+        #   filter/inspector controls keep native arrow navigation.
+        # - Vim keys (h/j/k/l) work whenever focus is in the grid OR anywhere
+        #   outside search/sidebar/text inputs (auto-focusing the grid).
+        in_grid = self._grid_has_focus or self._focus_is_grid(focus)
+        is_hjkl = (
+            not ctrl
+            and not alt
+            and not super_mod
+            and keyval
+            in (
+                Gdk.KEY_h,
+                Gdk.KEY_H,
+                Gdk.KEY_j,
+                Gdk.KEY_J,
+                Gdk.KEY_k,
+                Gdk.KEY_K,
+                Gdk.KEY_l,
+                Gdk.KEY_L,
+            )
+        )
+        if not in_grid:
+            if (
+                not is_hjkl
+                or in_search
+                or in_sidebar
+                or self.is_viewer_open()
+                or isinstance(focus, (Gtk.Editable, Gtk.TextView))
+            ):
+                return False
+            self._set_grid_focus(True)
+            self.focus_grid()
+        elif not self._grid_has_focus:
+            self._set_grid_focus(True)
 
         # Grid movement (reading order is left→right, top→bottom):
         #   Left/Right / h/l  → previous / next image
@@ -10740,24 +10801,24 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         shift = bool(state & Gdk.ModifierType.SHIFT_MASK)
         # Note: ctrl already computed above for other bindings
         if keyval in (Gdk.KEY_Right, Gdk.KEY_KP_Right) or (
-            keyval in (Gdk.KEY_l, Gdk.KEY_L) and not ctrl
+            keyval in (Gdk.KEY_l, Gdk.KEY_L) and not ctrl and not alt and not super_mod
         ):
             self.move_selection(1, extend=shift, keep_selection=ctrl and not shift)
             return True
         if keyval in (Gdk.KEY_Left, Gdk.KEY_KP_Left) or (
-            keyval in (Gdk.KEY_h, Gdk.KEY_H) and not ctrl
+            keyval in (Gdk.KEY_h, Gdk.KEY_H) and not ctrl and not alt and not super_mod
         ):
             self.move_selection(-1, extend=shift, keep_selection=ctrl and not shift)
             return True
         if keyval in (Gdk.KEY_Down, Gdk.KEY_KP_Down) or (
-            keyval in (Gdk.KEY_j, Gdk.KEY_J) and not ctrl
+            keyval in (Gdk.KEY_j, Gdk.KEY_J) and not ctrl and not alt and not super_mod
         ):
             self.move_selection(
                 self._cols, extend=shift, keep_selection=ctrl and not shift
             )
             return True
         if keyval in (Gdk.KEY_Up, Gdk.KEY_KP_Up) or (
-            keyval in (Gdk.KEY_k, Gdk.KEY_K) and not ctrl
+            keyval in (Gdk.KEY_k, Gdk.KEY_K) and not ctrl and not alt and not super_mod
         ):
             self.move_selection(
                 -self._cols, extend=shift, keep_selection=ctrl and not shift

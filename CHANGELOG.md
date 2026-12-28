@@ -7,6 +7,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.1.38] — 2026-12-27
+
+### Fixed
+
+- Fix `h`/`j`/`k`/`l` asset grid navigation stopping when GTK4 moves focus onto a `GtkGridView` child tile (`notify::has-focus` now checks descendant focus via `_focus_is_grid` instead of `grid.has_focus()`).
+- Focus the asset grid on initial library load, allow plain `h`/`j`/`k`/`l` to focus and navigate the grid from non-text/non-sidebar chrome (while keeping arrow keys native to sidebar/dropdowns), and support `j`/`k` alongside `h`/`l` in the inline viewer.
+
 ## [0.1.37] — 2026-12-27
 
 ### Fixed
