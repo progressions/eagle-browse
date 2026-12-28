@@ -614,6 +614,12 @@ def _apply_folder_auto_tags(
     return True
 
 
+def _find_smart_node(roots: list[Any], smart_id: str) -> dict[str, Any] | None:
+    """Return the raw smart-folder dict for *smart_id* (unwrapping ``_find_smart_in_tree``)."""
+    found = _find_smart_in_tree(roots, smart_id)
+    return found[0] if found is not None else None
+
+
 def _apply_smart_create(
     raw_smart: list[dict[str, Any]],
     *,
@@ -625,7 +631,7 @@ def _apply_smart_create(
     when_ms: int,
 ) -> bool:
     meta = {"smartFolders": raw_smart}
-    if _find_smart_in_tree(_smart_folder_roots(meta), smart_id) is not None:
+    if _find_smart_node(_smart_folder_roots(meta), smart_id) is not None:
         return False
     node: dict[str, Any] = {
         "id": smart_id,
@@ -636,7 +642,7 @@ def _apply_smart_create(
         "children": [],
     }
     if parent_id:
-        parent = _find_smart_in_tree(_smart_folder_roots(meta), parent_id)
+        parent = _find_smart_node(_smart_folder_roots(meta), parent_id)
         if parent is None:
             raw_smart.append(node)
         else:
@@ -658,7 +664,7 @@ def _apply_smart_update(
 ) -> bool:
     meta = {"smartFolders": raw_smart}
     roots = _smart_folder_roots(meta)
-    node = _find_smart_in_tree(roots, smart_id)
+    node = _find_smart_node(roots, smart_id)
     if node is None:
         return False
     if name is not None:
@@ -671,13 +677,13 @@ def _apply_smart_update(
         cur_parent = _smart_parent_id(roots, smart_id)
         new_parent = parent_id or None
         if new_parent != cur_parent:
-            if new_parent and new_parent in _smart_descendant_ids(node):
+            if new_parent and (new_parent == smart_id or new_parent in _smart_descendant_ids(node)):
                 return False
             # detach
             if cur_parent is None:
                 roots[:] = [n for n in roots if isinstance(n, dict) and n.get("id") != smart_id]
             else:
-                old_p = _find_smart_in_tree(roots, str(cur_parent))
+                old_p = _find_smart_node(roots, str(cur_parent))
                 if old_p is not None:
                     old_p["children"] = [
                         n for n in (old_p.get("children") or [])
@@ -687,7 +693,7 @@ def _apply_smart_update(
             if new_parent is None:
                 roots.append(node)
             else:
-                new_p = _find_smart_in_tree(roots, str(new_parent))
+                new_p = _find_smart_node(roots, str(new_parent))
                 if new_p is not None:
                     new_p.setdefault("children", []).append(node)
                 else:
@@ -700,15 +706,15 @@ def _apply_smart_update(
 def _apply_smart_delete(raw_smart: list[dict[str, Any]], *, smart_id: str) -> int:
     meta = {"smartFolders": raw_smart}
     roots = _smart_folder_roots(meta)
-    node = _find_smart_in_tree(roots, smart_id)
+    node = _find_smart_node(roots, smart_id)
     if node is None:
         return 0
-    removed = len(_smart_descendant_ids(node))
+    removed = 1 + len(_smart_descendant_ids(node))
     parent = _smart_parent_id(roots, smart_id)
     if parent is None:
         roots[:] = [n for n in roots if isinstance(n, dict) and n.get("id") != smart_id]
     else:
-        p = _find_smart_in_tree(roots, str(parent))
+        p = _find_smart_node(roots, str(parent))
         if p is not None:
             p["children"] = [
                 n for n in (p.get("children") or [])
@@ -726,10 +732,10 @@ def _apply_smart_move(
 ) -> bool:
     meta = {"smartFolders": raw_smart}
     roots = _smart_folder_roots(meta)
-    node = _find_smart_in_tree(roots, smart_id)
+    node = _find_smart_node(roots, smart_id)
     if node is None:
         return False
-    if target_id and target_id in _smart_descendant_ids(node):
+    if target_id and (target_id == smart_id or target_id in _smart_descendant_ids(node)):
         return False
 
     # detach
@@ -737,7 +743,7 @@ def _apply_smart_move(
     if cur_parent is None:
         roots[:] = [n for n in roots if isinstance(n, dict) and n.get("id") != smart_id]
     else:
-        old_p = _find_smart_in_tree(roots, str(cur_parent))
+        old_p = _find_smart_node(roots, str(cur_parent))
         if old_p is not None:
             old_p["children"] = [
                 n for n in (old_p.get("children") or [])
@@ -751,7 +757,7 @@ def _apply_smart_move(
             roots.append(node)
         return True
 
-    target = _find_smart_in_tree(roots, target_id)
+    target = _find_smart_node(roots, target_id)
     if target is None:
         roots.append(node)
         return True
@@ -760,7 +766,8 @@ def _apply_smart_move(
         return True
 
     t_parent = _smart_parent_id(roots, target_id)
-    siblings = roots if t_parent is None else _find_smart_in_tree(roots, str(t_parent)).setdefault("children", [])  # type: ignore[union-attr]
+    parent_node = None if t_parent is None else _find_smart_node(roots, str(t_parent))
+    siblings = roots if parent_node is None else parent_node.setdefault("children", [])
     idx = next(
         (i for i, n in enumerate(siblings) if isinstance(n, dict) and n.get("id") == target_id),
         len(siblings),
@@ -1937,8 +1944,8 @@ class S3EagleLibrary(EagleLibrary):
     def delete_smart_folder(self, smart_id: str) -> int:
         if smart_id not in self.smart_folders_by_id:
             raise WriteError(f"Unknown smart folder id: {smart_id}")
-        node = _find_smart_in_tree(self._raw_smart_folders, smart_id)
-        count = len(_smart_descendant_ids(node)) if node is not None else 1
+        node = _find_smart_node(self._raw_smart_folders, smart_id)
+        count = 1 + len(_smart_descendant_ids(node)) if node is not None else 1
         self._publish_event({"op": "smart_folder_delete", "smart_id": smart_id})
         return count
 

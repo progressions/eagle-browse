@@ -7,6 +7,16 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.1.39] — 2026-12-28
+
+### Fixed
+
+- Unwrap `(node, parent_list, idx)` from `_find_smart_in_tree` in `s3_library.py` so nested smart-folder creation, editing, moving, and deletion work cleanly in Backblaze B2 mode and sync across peers.
+
+### Added
+
+- Automatically stamp `remade`, `remade-eunbi` / `remade-sofie`, and `remade-by:<id>` on source `inspo` videos when a character remake video imports into their set (`sets.apply_remake_lineage`).
+
 ## [0.1.38] — 2026-12-27
 
 ### Fixed

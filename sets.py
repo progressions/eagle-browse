@@ -184,6 +184,7 @@ def join_imported_by_name(library: Any, new_item: Any) -> str | None:
                 break
     tag = join_into_set(library, source, new_item)
     apply_upscale_lineage(library, source, new_item)
+    apply_remake_lineage(library, new_item, candidates=candidates, set_tag=tag)
     return tag
 
 
@@ -221,3 +222,78 @@ def apply_upscale_lineage(library: Any, source: Any, child: Any) -> None:
         )
     except WriteError:
         return
+
+
+_REMAKE_CHARACTERS = ("eunbi", "sofie")
+
+
+def apply_remake_lineage(
+    library: Any,
+    child: Any,
+    *,
+    candidates: Iterable[Any] = (),
+    set_tag: str | None = None,
+) -> list[str]:
+    """Mark source ``inspo`` video(s) as remade when a character video imports into their set.
+
+    Adds ``remade``, ``remade-<character>`` (e.g. ``remade-eunbi`` / ``remade-sofie``),
+    and ``remade-by:<child_id>`` on matching source inspo video items. Skips stills,
+    upscales, and inspo items themselves. Returns the list of updated inspo item ids.
+    """
+    from write import WriteError
+
+    if child is None or not getattr(child, "is_video", False):
+        return []
+    child_id = str(getattr(child, "id", "") or "")
+    if not child_id:
+        return []
+    name = str(getattr(child, "name", "") or "")
+    if UPSCALE_NAME_RE.search(name):
+        return []
+    child_tags = {str(t).lower() for t in (getattr(child, "tags", None) or [])}
+    if "inspo" in child_tags:
+        return []
+
+    name_l = name.lower()
+    char_tags = [
+        f"remade-{ch}"
+        for ch in _REMAKE_CHARACTERS
+        if ch in child_tags or ch in name_l
+    ]
+    if not char_tags:
+        return []
+
+    pool: list[Any] = list(candidates)
+    if set_tag:
+        pool.extend(items_with_set_tag(getattr(library, "items", None) or (), set_tag))
+
+    seen_ids: set[str] = set()
+    targets: list[Any] = []
+    for it in pool:
+        iid = str(getattr(it, "id", "") or "")
+        if not iid or iid == child_id or iid in seen_ids:
+            continue
+        seen_ids.add(iid)
+        if getattr(it, "is_deleted", False) or not getattr(it, "is_video", False):
+            continue
+        it_tags = {str(t).lower() for t in (getattr(it, "tags", None) or [])}
+        if "inspo" not in it_tags:
+            continue
+        targets.append(it)
+
+    if not targets:
+        return []
+
+    add_tags = ["remade", *char_tags, f"remade-by:{child_id.lower()}"]
+    updated: list[str] = []
+    for src in targets:
+        existing = {str(t).lower() for t in (getattr(src, "tags", None) or [])}
+        missing = [t for t in add_tags if t not in existing]
+        if not missing:
+            continue
+        try:
+            library.update_items_batch([src.id], add_tags=missing)
+            updated.append(src.id)
+        except WriteError:
+            continue
+    return updated

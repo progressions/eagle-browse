@@ -492,6 +492,21 @@ class S3PeerLibraryTests(unittest.TestCase):
                     }
                 ],
             )
+            # Nested smart folder create, update, move, and delete
+            sf_child = ginger.create_smart_folder(
+                "Child SF",
+                parent_id=sf.id,
+                conditions=[{"match": "AND", "boolean": "TRUE", "rules": [{"property": "tags", "method": "union", "value": ["eunbi"]}]}],
+            )
+            ginger.update_smart_folder(
+                sf_child.id,
+                name="Child SF Updated",
+                conditions=[{"match": "AND", "boolean": "TRUE", "rules": [{"property": "tags", "method": "union", "value": ["remade-eunbi"]}]}],
+            )
+            ginger.move_smart_folder(sf_child.id, target_id=sf.id, place="after")
+            removed_sf = ginger.delete_smart_folder(sf_child.id)
+            self.assertEqual(removed_sf, 1)
+            self.assertNotIn(sf_child.id, ginger.smart_folders_by_id)
             ginger.rename_item(res.item_id, "eunbi-hero-shot")
             ok_del, err_del = ginger.set_items_deleted([up_res.item_id], deleted=True)
             self.assertEqual(ok_del, [up_res.item_id])
@@ -502,6 +517,7 @@ class S3PeerLibraryTests(unittest.TestCase):
             self.assertIn(folder.id, eric.folders_by_id)
             self.assertEqual(eric.folders_by_id[folder.id].tags, ["eunbi"])
             self.assertIn(sf.id, eric.smart_folders_by_id)
+            self.assertNotIn(sf_child.id, eric.smart_folders_by_id)
             self.assertEqual(eric.items_by_id[res.item_id].name, "eunbi-hero-shot")
             self.assertTrue(eric.items_by_id[up_res.item_id].is_deleted)
             self.assertEqual(eric.item_marks(res.item_id), {"in": 1.25, "out": 4.75})
