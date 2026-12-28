@@ -7,6 +7,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.1.41] — 2026-12-28
+
+### Fixed
+
+- Detect GTK4 ghost windows on Hyprland (where `GSK_RENDERER=gl` under NVIDIA VRAM exhaustion reports GTK `mapped=True` without committing a Wayland buffer) by querying `hyprctl -j clients` in both `_on_activate` and the 3-second startup watchdog, and automatically re-exec with `GSK_RENDERER=cairo` (zero GPU VRAM) so Eagle Browse always opens reliably even while ComfyUI saturates VRAM.
+
 ## [0.1.40] — 2026-12-28
 
 ### Changed

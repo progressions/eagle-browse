@@ -10,6 +10,7 @@ from types import SimpleNamespace
 
 from shutdown_gate import (
     attach_gui_log_file,
+    compositor_has_pid_window,
     gui_log,
     pick_live_window,
     reap_stale_windows,
@@ -120,3 +121,48 @@ class ShutdownGateTest(unittest.TestCase):
             gui_log("hello watchdog", log_path=log_path)
             text = log_path.read_text(encoding="utf-8")
             self.assertIn("hello watchdog", text)
+
+    def test_compositor_has_pid_window_parses_hyprctl_clients(self) -> None:
+        # Outside Hyprland -> None (unknown)
+        self.assertIsNone(compositor_has_pid_window(1234, env={}))
+
+        hypr_env = {"HYPRLAND_INSTANCE_SIGNATURE": "sig123"}
+
+        def fake_run_present(*_a, **_kw):
+            return SimpleNamespace(
+                returncode=0,
+                stdout='[{"pid": 999, "mapped": true}, {"pid": 1234, "mapped": true}]',
+            )
+
+        def fake_run_missing(*_a, **_kw):
+            return SimpleNamespace(
+                returncode=0,
+                stdout='[{"pid": 999, "mapped": true}]',
+            )
+
+        def fake_run_unmapped(*_a, **_kw):
+            return SimpleNamespace(
+                returncode=0,
+                stdout='[{"pid": 1234, "mapped": false}]',
+            )
+
+        self.assertIs(
+            compositor_has_pid_window(1234, env=hypr_env, runner=fake_run_present), True
+        )
+        self.assertIs(
+            compositor_has_pid_window(1234, env=hypr_env, runner=fake_run_missing), False
+        )
+        self.assertIs(
+            compositor_has_pid_window(1234, env=hypr_env, runner=fake_run_unmapped), False
+        )
+
+    def test_pick_live_window_rejects_gtk_mapped_window_when_compositor_says_missing(self) -> None:
+        # GTK claims visible=True, mapped=True, but Hyprland confirms no window exists
+        ghost = _FakeWindow(visible=True, mapped=True)
+        app = _FakeApp([ghost], active=ghost)
+        self.assertIs(pick_live_window(app, compositor_check=lambda: True), ghost)
+        self.assertIsNone(pick_live_window(app, compositor_check=lambda: False))
+        # force_all reaps ghost window even though GTK claims mapped=True
+        reaped = reap_stale_windows(app, force_all=True)
+        self.assertEqual(reaped, 1)
+        self.assertTrue(ghost.destroyed)

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import datetime as _dt
+import json
 import os
+import subprocess
 import sys
 import threading
 import traceback
@@ -54,8 +56,65 @@ def window_is_live(win: Any) -> bool:
     return True
 
 
-def pick_live_window(app: Any) -> Any | None:
-    """Return a live (visible + mapped) window owned by *app*, or None."""
+def compositor_has_pid_window(
+    pid: int | None = None,
+    *,
+    env: Any = None,
+    runner: Callable[..., Any] | None = None,
+) -> bool | None:
+    """Return True if Hyprland reports a mapped window for *pid*, False if none, None if unknown.
+
+    GTK4 can emit the widget ``map`` signal (and report ``get_mapped() == True``)
+    before a GPU buffer is ever committed to Wayland (for example under NVIDIA
+    VRAM exhaustion with ``GSK_RENDERER=gl``). Querying Hyprland directly tells
+    us whether a real window actually exists on screen.
+    """
+    environ = os.environ if env is None else env
+    if not environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return None
+    target_pid = os.getpid() if pid is None else int(pid)
+    run = subprocess.run if runner is None else runner
+    try:
+        proc = run(
+            ["hyprctl", "-j", "clients"],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+            check=False,
+        )
+    except Exception:  # noqa: BLE001
+        return None
+    if getattr(proc, "returncode", 1) != 0:
+        return None
+    try:
+        clients = json.loads(proc.stdout or "[]")
+    except ValueError:
+        return None
+    if not isinstance(clients, list):
+        return None
+    for client in clients:
+        if not isinstance(client, dict):
+            continue
+        try:
+            cpid = int(client.get("pid") or 0)
+        except (TypeError, ValueError):
+            continue
+        if cpid == target_pid and bool(client.get("mapped", True)):
+            return True
+    return False
+
+
+def pick_live_window(
+    app: Any,
+    *,
+    compositor_check: Callable[[], bool | None] | None = None,
+) -> Any | None:
+    """Return a live (visible + mapped) window owned by *app*, or None.
+
+    When *compositor_check* is supplied and returns ``False``, any window is
+    treated as stale/unmapped even if GTK itself still reports ``mapped=True``.
+    """
+    candidate = None
     active = None
     props = getattr(app, "props", None)
     if props is not None:
@@ -64,25 +123,35 @@ def pick_live_window(app: Any) -> Any | None:
         except Exception:  # noqa: BLE001
             active = None
     if window_is_live(active):
-        return active
-
-    get_windows = getattr(app, "get_windows", None)
-    if callable(get_windows):
+        candidate = active
+    else:
+        get_windows = getattr(app, "get_windows", None)
+        if callable(get_windows):
+            try:
+                for win in list(get_windows() or ()):
+                    if window_is_live(win):
+                        candidate = win
+                        break
+            except Exception:  # noqa: BLE001
+                pass
+    if candidate is None:
+        return None
+    if compositor_check is not None:
         try:
-            for win in list(get_windows() or ()):
-                if window_is_live(win):
-                    return win
+            if compositor_check() is False:
+                return None
         except Exception:  # noqa: BLE001
             pass
-    return None
+    return candidate
 
 
 def reap_stale_windows(
     app: Any,
     *,
     logger: Callable[[str], None] | None = None,
+    force_all: bool = False,
 ) -> int:
-    """Shut down and destroy any unmapped/invisible windows still held by *app*."""
+    """Shut down and destroy unmapped/invisible (or all, if *force_all*) windows held by *app*."""
     get_windows = getattr(app, "get_windows", None)
     if not callable(get_windows):
         return 0
@@ -93,7 +162,7 @@ def reap_stale_windows(
 
     reaped = 0
     for win in windows:
-        if window_is_live(win):
+        if not force_all and window_is_live(win):
             continue
         reaped += 1
         if logger is not None:

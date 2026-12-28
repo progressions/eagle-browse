@@ -95,6 +95,7 @@ from upscale_queue import (  # noqa: E402
 from clip_editor_hand import clip_editor_argv, media_flag  # noqa: E402
 from shutdown_gate import (  # noqa: E402
     attach_gui_log_file,
+    compositor_has_pid_window,
     gui_log,
     pick_live_window,
     reap_stale_windows,
@@ -487,6 +488,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         self.set_content(self._toast_overlay)
         self._library_ready = False
         self._ever_mapped = False
+        self._first_frame_painted = False
         self._map_watchdog_id = 0
         # Super+W (killactive) / window close must quit the process, not leave
         # a headless instance with a ThreadPoolExecutor alive.
@@ -2203,13 +2205,16 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
             pass
         self._query_worker.shutdown(wait=False)
 
-    def _arm_map_watchdog(self, timeout_s: int = 8) -> None:
-        """Exit cleanly if the compositor never maps this window after launch.
+    def _arm_map_watchdog(self, timeout_s: int = 3) -> None:
+        """Verify the compositor actually mapped this window after launch.
 
-        Prevents a failed Vulkan/Wayland surface allocation from leaving a
-        windowless primary instance squatting on the D-Bus single-instance name.
+        GTK4 fires the widget ``map`` signal before the GPU commits a frame, so
+        under NVIDIA VRAM exhaustion with ``GSK_RENDERER=gl`` GTK can report
+        ``mapped=True`` while Hyprland has no window at all. If the compositor
+        confirms no window exists after *timeout_s* seconds, quit cleanly and
+        re-exec with ``GSK_RENDERER=cairo`` (zero GPU VRAM).
         """
-        if self._ever_mapped or self._shutdown.is_set():
+        if self._shutdown.is_set():
             return
         if self._map_watchdog_id:
             try:
@@ -2220,7 +2225,15 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
 
         def _check_mapped() -> bool:
             self._map_watchdog_id = 0
-            if self._ever_mapped or self._shutdown.is_set() or window_is_live(self):
+            if self._shutdown.is_set():
+                return False
+            renderer = (os.environ.get("GSK_RENDERER") or "").strip().lower()
+            comp = compositor_has_pid_window()
+            if comp is True or (comp is None and window_is_live(self)):
+                gui_log(
+                    f"window confirmed on compositor "
+                    f"(renderer={renderer}, painted={self._first_frame_painted})"
+                )
                 return False
             vis = False
             mapped = False
@@ -2229,18 +2242,29 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
                 mapped = bool(self.get_mapped())
             except Exception:  # noqa: BLE001
                 pass
-            gui_log(
-                f"startup map watchdog fired after {timeout_s}s "
-                f"(visible={vis}, mapped={mapped}, renderer={os.environ.get('GSK_RENDERER', '')}); "
-                "quitting windowless instance"
-            )
-            self._shutdown_background()
             app = self.get_application()
+            can_fallback = (
+                renderer != "cairo"
+                and os.environ.get("EAGLE_BROWSE_CAIRO_FALLBACK") != "1"
+            )
+            gui_log(
+                f"startup watchdog fired after {timeout_s}s: window not on compositor "
+                f"(comp={comp}, visible={vis}, gtk_mapped={mapped}, "
+                f"painted={self._first_frame_painted}, renderer={renderer}); "
+                + (
+                    "falling back to GSK_RENDERER=cairo"
+                    if can_fallback
+                    else "quitting windowless instance"
+                )
+            )
+            if app is not None and can_fallback:
+                setattr(app, "fallback_to_cairo", True)
+            self._shutdown_background()
             try:
                 self.destroy()
             except Exception:  # noqa: BLE001
                 pass
-            if app is not None and pick_live_window(app) is None:
+            if app is not None:
                 GLib.idle_add(app.quit)
             return False
 
@@ -2248,13 +2272,16 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
 
     def _on_window_mapped(self, *_args) -> None:
         self._ever_mapped = True
-        if self._map_watchdog_id:
-            try:
-                GLib.source_remove(self._map_watchdog_id)
-            except Exception:  # noqa: BLE001
-                pass
-            self._map_watchdog_id = 0
-        gui_log(f"window mapped (renderer={os.environ.get('GSK_RENDERER', '')})")
+        try:
+            surf = self.get_surface()
+            clock = surf.get_frame_clock() if surf is not None else None
+            if clock is not None:
+                def _on_after_paint(*_a) -> None:
+                    self._first_frame_painted = True
+                clock.connect("after-paint", _on_after_paint)
+        except Exception:  # noqa: BLE001
+            pass
+        gui_log(f"window gtk-map (renderer={os.environ.get('GSK_RENDERER', '')})")
 
     def _on_window_destroyed(self, *_args) -> None:
         """Fallback cleanup if the compositor destroys the window without close-request."""
@@ -10923,6 +10950,7 @@ class EagleBrowseApp(Adw.Application):
         )
         self.library = library if library is not None else open_library(library_spec)
         self._preloaded = preloaded
+        self.fallback_to_cairo = False
         self.connect("activate", self._on_activate)
         self.connect("shutdown", self._on_shutdown)
 
@@ -10939,16 +10967,30 @@ class EagleBrowseApp(Adw.Application):
             pass
 
     def _on_activate(self, app: Adw.Application) -> None:
-        win = pick_live_window(self)
+        win = pick_live_window(self, compositor_check=compositor_has_pid_window)
         if win is not None:
             gui_log("activate: presenting existing mapped window")
             win.present()
             return
-        reaped = reap_stale_windows(self, logger=gui_log)
+        comp_missing = compositor_has_pid_window() is False
+        reaped = reap_stale_windows(self, logger=gui_log, force_all=comp_missing)
         if reaped:
+            renderer = (os.environ.get("GSK_RENDERER") or "").strip().lower()
+            if (
+                comp_missing
+                and renderer != "cairo"
+                and os.environ.get("EAGLE_BROWSE_CAIRO_FALLBACK") != "1"
+            ):
+                gui_log(
+                    f"activate: reaped {reaped} window(s) missing from compositor "
+                    f"(renderer={renderer}); falling back to GSK_RENDERER=cairo"
+                )
+                self.fallback_to_cairo = True
+                GLib.idle_add(self.quit)
+                return
             gui_log(f"activate: reaped {reaped} unmapped window(s); creating fresh window")
         # No live window: either first launch, or a stale unmapped window was
-        # reaped after a compositor/Vulkan hiccup. Show chrome immediately; the
+        # reaped after a compositor/GPU hiccup. Show chrome immediately; the
         # library scan runs in a background thread (see _start_library_load).
         preloaded = self._preloaded
         self._preloaded = None
@@ -10958,7 +11000,7 @@ class EagleBrowseApp(Adw.Application):
             window._arm_map_watchdog()
         except Exception as exc:  # noqa: BLE001
             gui_log(f"activate failed: {exc!r}")
-            reap_stale_windows(self, logger=gui_log)
+            reap_stale_windows(self, logger=gui_log, force_all=True)
             GLib.idle_add(self.quit)
             raise
 
@@ -11009,7 +11051,15 @@ def main(argv: list[str] | None = None) -> int:
 
     apply_omarchy_theme()
     app = EagleBrowseApp(target, library=library, preloaded=preloaded)
-    return app.run(None)
+    rc = app.run(None)
+    if getattr(app, "fallback_to_cairo", False):
+        env = dict(os.environ)
+        env["GSK_RENDERER"] = "cairo"
+        env["EAGLE_BROWSE_CAIRO_FALLBACK"] = "1"
+        exec_argv = [sys.executable, *sys.argv]
+        gui_log(f"re-execing with GSK_RENDERER=cairo: {exec_argv}")
+        os.execve(sys.executable, exec_argv, env)
+    return rc
 
 
 if __name__ == "__main__":
