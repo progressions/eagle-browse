@@ -7,6 +7,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.1.44] — 2026-12-30
+
+### Added
+
+- Add `Ideogram 4.6` (`ideogram`) as an optional engine toggle in the `Enhance bust` dialog (`app.py`, `integrations_queue.py`).
+
 ## [0.1.43] — 2026-12-30
 
 ### Fixed

@@ -5525,7 +5525,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         return [key for key, btn in buttons.items() if btn.get_active()]
 
     def queue_enhance_bust_dialog(self) -> None:
-        """Pick one or more bust engines. Qwen is checked; Flux and Krea stay optional."""
+        """Pick one or more bust engines. Qwen is checked; Flux, Krea, and Ideogram stay optional."""
         item = self._integrations_focus_item(still_only=True)
         if item is None:
             return
@@ -5539,6 +5539,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
                 ("qwen", "Qwen (default)"),
                 ("klein", "Flux Klein"),
                 ("krea2", "Krea 2"),
+                ("ideogram", "Ideogram 4.6"),
             ],
             default_key=DEFAULT_BUST_ENGINE,
             multi=True,

@@ -28,7 +28,7 @@ EDIT_PATH = "/api/v1/edit"
 OFFLINE_TOAST = "PromptForge not answering"
 NO_PROMPT_LINKED_TOAST = "No PromptForge prompt linked"
 
-BUST_ENGINES = ("qwen", "krea2", "klein")
+BUST_ENGINES = ("qwen", "krea2", "klein", "ideogram")
 WARDROBE_ENGINES = ("qwen", "krea2", "klein")
 # PromptForge API engine keys and their display names, in dialog order.
 EDIT_ENGINE_LABELS = {
@@ -166,6 +166,9 @@ def normalize_bust_engine(raw: str | None) -> str | None:
         "qwen": "qwen",
         "krea": "krea2",
         "krea2": "krea2",
+        "ideogram": "ideogram",
+        "ideogram-4.6": "ideogram",
+        "ideogram46": "ideogram",
     }
     return aliases.get(key)
 
@@ -179,6 +182,9 @@ def normalize_wardrobe_engine(raw: str | None) -> str | None:
         "qwen": "qwen",
         "krea": "krea2",
         "krea2": "krea2",
+        "ideogram": "ideogram",
+        "ideogram-4.6": "ideogram",
+        "ideogram46": "ideogram",
     }
     return aliases.get(key)
 
@@ -352,7 +358,12 @@ def post_bust_enhance(
     }
     result = _post_json(BUST_PATH, payload)
     if result.status == STATUS_OK:
-        label = {"klein": "Flux Klein", "qwen": "Qwen", "krea2": "Krea 2"}.get(eng, eng)
+        label = {
+            "klein": "Flux Klein",
+            "qwen": "Qwen",
+            "krea2": "Krea 2",
+            "ideogram": "Ideogram 4.6",
+        }.get(eng, eng)
         return IntegrationResult(STATUS_OK, f"Queued bust ({label}) on Eric")
     return result
 
@@ -388,7 +399,12 @@ def post_wardrobe_apply(
     }
     result = _post_json(WARDROBE_PATH, payload)
     if result.status == STATUS_OK:
-        label = {"klein": "Flux Klein", "qwen": "Qwen", "krea2": "Krea 2"}.get(eng, eng)
+        label = {
+            "klein": "Flux Klein",
+            "qwen": "Qwen",
+            "krea2": "Krea 2",
+            "ideogram": "Ideogram 4.6",
+        }.get(eng, eng)
         return IntegrationResult(STATUS_OK, f"Queued wardrobe ({label}) on Eric")
     return result
 
