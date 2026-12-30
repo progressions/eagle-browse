@@ -7,6 +7,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.1.45] — 2026-12-30
+
+### Changed
+
+- Pressing `e` (`reveal_selected_in_files`) now populates a clean reveal folder (`~/.cache/eagle-browse/reveal/`) containing only the selected or marked asset(s) with clean display filenames (hardlinked with zero copy overhead, falling back to symlink/copy) and opens the default file manager (`folio` on Eric/Jack, `nautilus --select` on Ginger) directly there instead of dumping you into the cluttered B2 media cache directory.
+- Prefer `xdg-open` in `_open_folder` so folder opens honor the user's default file manager (`folio`) before falling back to `nautilus`.
+
 ## [0.1.44] — 2026-12-30
 
 ### Added
