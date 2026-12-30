@@ -3651,7 +3651,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         # synchronous WAN delta fetch before querying the local in-memory replica.
         # Switch immediately (~30ms) and refresh B2 changes asynchronously.
         if is_s3 and revalidate:
-            self._schedule_external_refresh(delay_ms=0)
+            self._request_external_refresh(0)
             revalidate = False
 
         def work(cancel: threading.Event) -> None:

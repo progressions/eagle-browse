@@ -102,3 +102,49 @@ class HjklNavigationTests(unittest.TestCase):
             [c.args for c in win.viewer_navigate.call_args_list],
             [(+1,), (-1,)],
         )
+
+    def test_s3_refresh_items_schedules_async_external_refresh(self) -> None:
+        import threading
+        from filters import ViewFilters
+
+        win = EagleBrowseWindow.__new__(EagleBrowseWindow)
+        win._shutdown = threading.Event()
+        win._query_gen = 0
+        win.current_folder_id = None
+        win.current_smart_folder_id = None
+        win._special_view = None
+        win._set_view_tag = None
+        win._collapse_groups = False
+        win.include_descendants = True
+        win._filter_text = ""
+        win._view_filters = ViewFilters()
+        win._scope_label = lambda: "All items"
+        win.status_left = Mock()
+        win._cancel_scroll_restore = Mock()
+        win._request_external_refresh = Mock()
+        win._ui_idle = Mock()
+        win._sort_items = lambda xs: xs
+        win._smart_counts = {}
+        win._special_counts = {}
+        win.library = SimpleNamespace(
+            is_s3=True,
+            is_remote=True,
+            query=Mock(return_value=[]),
+            refresh_changed_items=Mock(),
+            scan_new_items=Mock(),
+        )
+
+        ran_work = []
+
+        class _InlineWorker:
+            def submit(self, fn):
+                ran_work.append(fn)
+                fn(threading.Event())
+
+        win._query_worker = _InlineWorker()
+        win.refresh_items(reset_selection=True, scroll_to_top=True, revalidate=True)
+
+        win._request_external_refresh.assert_called_once_with(0)
+        win.library.refresh_changed_items.assert_not_called()
+        win.library.scan_new_items.assert_not_called()
+        win.library.query.assert_called_once()

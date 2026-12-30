@@ -7,6 +7,12 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.1.43] — 2026-12-30
+
+### Fixed
+
+- Fix `AttributeError` in `refresh_items()` on Backblaze B2 (`_request_external_refresh(0)` instead of `_schedule_external_refresh(delay_ms=0)`).
+
 ## [0.1.42] — 2026-12-30
 
 ### Fixed
