@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -241,6 +242,100 @@ def _spawn_detached(cmd: list[str], env: dict[str, str] | None = None) -> bool:
         )
         return True
     except (FileNotFoundError, OSError):
+        return False
+
+
+def _default_reveal_dir() -> Path:
+    override = (os.environ.get("EAGLE_REVEAL_DIR") or "").strip()
+    if override:
+        return Path(override).expanduser()
+    xdg_cache = (os.environ.get("XDG_CACHE_HOME") or "").strip()
+    base = Path(xdg_cache).expanduser() if xdg_cache else (Path.home() / ".cache")
+    return base / "eagle-browse" / "reveal"
+
+
+def _reveal_filename(item: Any, src: Path) -> str:
+    raw = (getattr(item, "display_name", "") or "").strip() or src.name
+    cleaned = re.sub(r"[/\\\x00-\x1f]+", "_", raw).strip(" .")
+    if not cleaned:
+        cleaned = src.name or "asset"
+    if not Path(cleaned).suffix and src.suffix:
+        cleaned = f"{cleaned}{src.suffix}"
+    return cleaned
+
+
+def _prepare_reveal_dir(
+    resolved: list[tuple[Any, Path | None]],
+    reveal_dir: Path | None = None,
+) -> tuple[Path, list[Path]]:
+    """Populate a clean folder containing only the selected/marked asset(s).
+
+    Removes stale file entries from previous reveals so the file manager opens
+    directly to the requested asset(s) instead of a cluttered cache directory.
+    Uses hardlinks when on the same filesystem (zero copy, regular file for
+    drag-and-drop and upload portals), falling back to symlinks then copies.
+    """
+    target_dir = (reveal_dir or _default_reveal_dir()).expanduser()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    for entry in list(target_dir.iterdir()):
+        try:
+            if not entry.is_dir() or entry.is_symlink():
+                entry.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    created: list[Path] = []
+    used_lower: set[str] = set()
+    for item, lp in resolved:
+        if lp is None or not lp.is_file():
+            continue
+        src = lp.resolve()
+        name = _reveal_filename(item, src)
+        dest = target_dir / name
+        if name.lower() in used_lower or dest.exists() or dest.is_symlink():
+            stem = Path(name).stem
+            suf = Path(name).suffix
+            n = 2
+            while True:
+                cand = f"{stem}_{n}{suf}"
+                dest = target_dir / cand
+                if (
+                    cand.lower() not in used_lower
+                    and not dest.exists()
+                    and not dest.is_symlink()
+                ):
+                    name = cand
+                    break
+                n += 1
+        used_lower.add(name.lower())
+        linked = False
+        try:
+            os.link(src, dest)
+            linked = True
+        except OSError:
+            pass
+        if not linked:
+            try:
+                os.symlink(src, dest)
+                linked = True
+            except OSError:
+                pass
+        if not linked:
+            shutil.copy2(src, dest)
+        created.append(dest)
+    return target_dir, created
+
+
+def _default_file_manager_is_nautilus() -> bool:
+    try:
+        out = subprocess.check_output(
+            ["xdg-mime", "query", "default", "inode/directory"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1.5,
+        ).strip()
+        return "nautilus" in out.lower()
+    except Exception:  # noqa: BLE001
         return False
 
 # Decode thumbs off the UI thread; textures are applied on the main loop.
@@ -4906,32 +5001,47 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
         self._with_local_media(clips, on_ready=finish, label="Downloading")
 
     def reveal_selected_in_files(self) -> None:
-        """Open Nautilus with the focused (or first marked) file selected."""
+        """Open the file manager on a clean folder with only the selected/marked asset(s)."""
         items = self._effective_hand_off_items()
         if not items:
             self._toast("Nothing selected")
             return
 
         def finish(resolved: list[tuple[Item, Path | None]]) -> None:
-            lp = resolved[0][1] if resolved else None
-            if lp is None or not lp.is_file():
+            valid = [
+                (it, lp) for it, lp in resolved if lp is not None and lp.is_file()
+            ]
+            if not valid:
                 self._toast("File missing")
                 return
-            path = str(lp.resolve())
-            # Prefer selecting the file; fall back to opening its folder
-            commands = [
-                ["nautilus", "--select", path],
-                ["xdg-open", str(Path(path).parent)],
-            ]
+            try:
+                reveal_dir, revealed = _prepare_reveal_dir(valid)
+            except OSError as exc:
+                self._toast(f"Could not prepare reveal folder: {exc}")
+                return
+            if not revealed:
+                self._toast("File missing")
+                return
+            prefer_nautilus = _default_file_manager_is_nautilus()
+            commands: list[list[str]] = []
+            if prefer_nautilus:
+                commands.append(["nautilus", "--select", str(revealed[0])])
+            commands.append(["xdg-open", str(reveal_dir)])
+            if not prefer_nautilus:
+                commands.append(["nautilus", "--select", str(revealed[0])])
             for cmd in commands:
                 if not _spawn_detached(cmd):
                     continue
-                if cmd[0] == "nautilus":
-                    self._toast("Opened in Files · drag into the upload dialog if needed")
+                if len(revealed) == 1:
+                    self._toast(
+                        "Opened in Files · drag into the upload dialog if needed"
+                    )
+                else:
+                    self._toast(f"Opened {len(revealed)} items in Files")
                 return
             self._toast("Could not open file manager")
 
-        self._with_local_media([items[0]], on_ready=finish, label="Caching")
+        self._with_local_media(items, on_ready=finish, label="Caching")
 
     def copy_marked_paths(self, *, as_file_uris: bool = False) -> None:
         items = self._effective_hand_off_items()
@@ -7267,8 +7377,8 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
     def _open_folder(self, folder: Path) -> bool:
         """Open a directory in the file manager. Returns True if a process started."""
         commands = [
-            ["nautilus", str(folder)],
             ["xdg-open", str(folder)],
+            ["nautilus", str(folder)],
         ]
         for cmd in commands:
             if _spawn_detached(cmd):
