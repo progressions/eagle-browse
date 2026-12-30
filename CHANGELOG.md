@@ -7,6 +7,13 @@ and this project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+## [0.1.42] — 2026-12-30
+
+### Fixed
+
+- Apply folder auto-tags (e.g. adding an asset to `Eunbi` → auto-tag `eunbi`) in Backblaze B2 mode on single updates, batch updates, and direct imports (`s3_library.py`), matching local library behavior across all peers.
+- Make sidebar view switching (including clicking `All items`) instant in Backblaze B2 mode by querying the local in-memory replica immediately and running B2 delta sync asynchronously in the background instead of blocking the view switch on WAN network I/O.
+
 ## [0.1.41] — 2026-12-28
 
 ### Fixed

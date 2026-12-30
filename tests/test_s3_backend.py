@@ -949,6 +949,54 @@ class S3MigrateAndExportTests(unittest.TestCase):
             self.assertEqual(len(snap_gets), 1)
             self.assertEqual(len(event_gets), 2)
 
+    def test_folder_auto_tags_applied_on_b2_update_batch_and_import(self) -> None:
+        with _MockS3Server() as srv, tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cfg = srv.config()
+
+            ginger = S3EagleLibrary(cfg, cache_dir=root / "cache-ginger", client_id="ginger")
+            ginger.load(optimistic=False)
+            jack = S3EagleLibrary(cfg, cache_dir=root / "cache-jack", client_id="jack")
+            jack.load(optimistic=False)
+
+            folder = ginger.create_folder("Eunbi")
+            ginger.set_folder_auto_tags(folder.id, ["eunbi"])
+
+            p1 = root / "a.png"
+            p2 = root / "b.png"
+            p3 = root / "c.png"
+            p1.write_bytes(_make_png(16, 16, (10, 20, 30)))
+            p2.write_bytes(_make_png(16, 16, (40, 50, 60)))
+            p3.write_bytes(_make_png(16, 16, (70, 80, 90)))
+
+            r1 = ginger.import_path(p1)
+            r2 = ginger.import_path(p2)
+            # Import directly into folder Eunbi -> auto-tag applied
+            r3 = ginger.import_path(p3, folders=[folder.id])
+            assert r1.item_id and r2.item_id and r3.item_id
+            self.assertIn("eunbi", ginger.items_by_id[r3.item_id].tags)
+
+            # Single update_item adding folder -> auto-tag applied
+            ginger.update_item(r1.item_id, add_folders=[folder.id])
+            self.assertIn("eunbi", ginger.items_by_id[r1.item_id].tags)
+
+            # Batch update_items_batch adding folder -> auto-tag applied
+            ok_n, errs = ginger.update_items_batch([r2.item_id], add_folders=[folder.id])
+            self.assertEqual((ok_n, errs), (1, []))
+            self.assertIn("eunbi", ginger.items_by_id[r2.item_id].tags)
+
+            # Removing the tag while keeping the folder should NOT re-add it on later folder-noop update
+            ginger.update_item(r1.item_id, remove_tags=["eunbi"])
+            self.assertNotIn("eunbi", ginger.items_by_id[r1.item_id].tags)
+            ginger.update_item(r1.item_id, set_folders=[folder.id])
+            self.assertNotIn("eunbi", ginger.items_by_id[r1.item_id].tags)
+
+            # Peer Jack replays all events and sees identical auto-tags
+            jack.refresh_changed_items()
+            self.assertNotIn("eunbi", jack.items_by_id[r1.item_id].tags)
+            self.assertIn("eunbi", jack.items_by_id[r2.item_id].tags)
+            self.assertIn("eunbi", jack.items_by_id[r3.item_id].tags)
+
 
 if __name__ == "__main__":
     unittest.main()

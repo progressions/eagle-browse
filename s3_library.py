@@ -1529,12 +1529,18 @@ class S3EagleLibrary(EagleLibrary):
                         remove_tags=ev.get("remove_tags"),
                     )
                 if any(k in ev for k in ("set_folders", "add_folders", "remove_folders")):
+                    before_folders = set(data.get("folders") or [])
                     apply_folders(
                         data,
                         set_folders=ev.get("set_folders"),
                         add_folders=ev.get("add_folders"),
                         remove_folders=ev.get("remove_folders"),
                     )
+                    added_folders = set(data.get("folders") or []) - before_folders
+                    if added_folders:
+                        auto = self.auto_tags_for_folders(added_folders)
+                        if auto:
+                            apply_tags(data, add_tags=auto)
                 it.tags = canonicalize_tags(data.get("tags") or [])
                 it.tag_set = frozenset(it.tags)
                 it.folders = [str(f) for f in (data.get("folders") or []) if f]
@@ -2171,7 +2177,7 @@ class S3EagleLibrary(EagleLibrary):
     def _auto_tags_for_folders(self, folder_ids: list[str]) -> list[str]:
         if not folder_ids:
             return []
-        return folder_auto_tags_from_metadata({"folders": self._raw_folders}, folder_ids)
+        return self.auto_tags_for_folders(folder_ids)
 
     def import_path(
         self,

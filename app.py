@@ -3646,6 +3646,13 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
             revalidate = reset_selection
         if scroll_to_top:
             self._cancel_scroll_restore()
+        is_s3 = bool(getattr(self.library, "is_s3", False))
+        # On Backblaze B2, never stall sidebar switches (e.g. "All items") on a
+        # synchronous WAN delta fetch before querying the local in-memory replica.
+        # Switch immediately (~30ms) and refresh B2 changes asynchronously.
+        if is_s3 and revalidate:
+            self._schedule_external_refresh(delay_ms=0)
+            revalidate = False
 
         def work(cancel: threading.Event) -> None:
             def keep(items: list[Item], predicate) -> list[Item]:
@@ -3659,7 +3666,7 @@ class EagleBrowseWindow(Adw.ApplicationWindow):
 
             # A remote delta includes imports and edits. Fetching twice also
             # loses the first response's change notifications.
-            if reset_selection and not (revalidate and self.library.is_remote):
+            if reset_selection and not is_s3 and not (revalidate and self.library.is_remote):
                 try:
                     self.library.scan_new_items()
                 except Exception:  # noqa: BLE001
