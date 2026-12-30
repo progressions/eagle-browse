@@ -9,6 +9,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 from integrations_queue import (
+    BUST_PATH,
     DEFAULT_BUST_ENGINE,
     DEFAULT_EDIT_ENGINE,
     DEFAULT_FLAT_LAY_PROMPT,
@@ -27,6 +28,7 @@ from integrations_queue import (
     normalize_bust_engine,
     normalize_edit_engine,
     normalize_wardrobe_engine,
+    post_bust_enhance,
     post_edit,
     post_flat_lay,
     promptforge_base_url,
@@ -43,6 +45,9 @@ class IntegrationsQueueTest(unittest.TestCase):
         self.assertEqual(normalize_bust_engine("Flux"), "klein")
         self.assertEqual(normalize_bust_engine("krea"), "krea2")
         self.assertEqual(normalize_bust_engine("qwen"), "qwen")
+        self.assertEqual(normalize_bust_engine("ideogram"), "ideogram")
+        self.assertEqual(normalize_bust_engine("Ideogram-4.6"), "ideogram")
+        self.assertEqual(normalize_bust_engine("ideogram46"), "ideogram")
         self.assertIsNone(normalize_bust_engine("nope"))
         self.assertEqual(DEFAULT_BUST_ENGINE, "qwen")
 
@@ -83,6 +88,40 @@ class IntegrationsQueueTest(unittest.TestCase):
             IntegrationResult(STATUS_UNSUPPORTED, "Unknown edit engine"),
         ]
         self.assertIn("Queued 1, 1 failed", summarize_integration_results(mixed))
+
+
+class PostBustEnhanceTest(unittest.TestCase):
+    def test_posts_ideogram_engine_and_label(self) -> None:
+        captured: dict = {}
+
+        def fake_post_json(path: str, payload: dict):
+            captured["path"] = path
+            captured["payload"] = payload
+            return IntegrationResult(STATUS_OK, "Queued on Eric")
+
+        with mock.patch("integrations_queue._file_missing", return_value=False):
+            with mock.patch("integrations_queue._post_json", side_effect=fake_post_json):
+                item = SimpleNamespace(
+                    id="eagle-bust-1",
+                    is_image=True,
+                    path=Path("/x.png"),
+                    tag_set={"eunbi"},
+                    tags=[],
+                )
+                result = post_bust_enhance(item, engine="ideogram")
+
+        self.assertEqual(result.status, STATUS_OK)
+        self.assertEqual(result.toast, "Queued bust (Ideogram 4.6) on Eric")
+        self.assertEqual(captured["path"], BUST_PATH)
+        self.assertEqual(
+            captured["payload"],
+            {
+                "eagle_id": "eagle-bust-1",
+                "engine": "ideogram",
+                "character": "Eunbi",
+                "count": 2,
+            },
+        )
 
 
 class PostEditTest(unittest.TestCase):
